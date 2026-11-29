@@ -31,27 +31,48 @@ def _fresh_entity(name="RoundTrip"):
     return RecordingEntity(name=name, device_id=None)
 
 
-def test_use_opengl_roundtrip_and_default():
+def test_renderer_roundtrip_and_default():
     from chirp.config.schema import load_settings_dict
-    # Explicit False survives a round-trip.
+    # An explicit opt-in to OpenGL survives a round-trip.
     data = build_settings_dict([], view_mode={"columns": 1, "panel_height": 300,
-                                              "use_opengl": False})
-    assert data["view_mode"]["use_opengl"] is False
+                                              "renderer": "opengl"})
+    assert data["view_mode"]["renderer"] == "opengl"
+    assert "use_opengl" not in data["view_mode"]
     _, vm, _, _ = load_settings_dict(json.loads(json.dumps(data)))
-    assert vm["use_opengl"] is False
-    # Legacy file without the key loads with the default (True).
+    assert vm["renderer"] == "opengl"
+    # A file without the key loads with the default (raster).
     _, vm2, _, _ = load_settings_dict({"version": 1, "recordings": [],
                                     "view_mode": {"columns": 2, "panel_height": 200}})
-    assert vm2["use_opengl"] is True
+    assert vm2["renderer"] == "raster"
+
+
+def test_legacy_use_opengl_true_is_ignored_without_warning():
+    """Every config saved v3.6.1–v3.9.1 carries ``use_opengl: true`` —
+    auto-written, never chosen. Honouring it would keep the AnyDesk
+    freeze alive on every existing rig, so it loads as raster, silently."""
+    _, vm, _, warnings = load_settings_dict({
+        "version": 1, "recordings": [],
+        "view_mode": {"columns": 1, "panel_height": 300, "use_opengl": True}})
+    assert vm["renderer"] == "raster"
+    assert "use_opengl" not in vm
+    assert warnings == []
+
+
+def test_unknown_renderer_falls_back_to_raster_with_warning():
+    _, vm, _, warnings = load_settings_dict({
+        "version": 1, "recordings": [],
+        "view_mode": {"renderer": "vulkan"}})
+    assert vm["renderer"] == "raster"
+    assert any("renderer" in w for w in warnings)
 
 
 def test_empty_config_roundtrip():
     data = build_settings_dict([], view_mode={"columns": 3, "panel_height": 250})
     assert data["version"] == CONFIG_SCHEMA_VERSION
-    # use_opengl (Phase 4) / active_only (v3.3.0) default True when the
-    # caller doesn't set them.
+    # renderer (v3.9.2) defaults to raster, active_only (v3.3.0) to True
+    # when the caller doesn't set them.
     assert data["view_mode"] == {"columns": 3, "panel_height": 250,
-                                 "use_opengl": True, "active_only": True,
+                                 "renderer": "raster", "active_only": True,
                                  "fill_order": "column"}
     assert data["recordings"] == []
 
@@ -61,7 +82,7 @@ def test_empty_config_roundtrip():
 
     entities, vm, _, warnings = load_settings_dict(decoded)
     assert entities == []
-    assert vm == {"columns": 3, "panel_height": 250, "use_opengl": True,
+    assert vm == {"columns": 3, "panel_height": 250, "renderer": "raster",
                   "active_only": True, "fill_order": "column"}
     assert warnings == []
 

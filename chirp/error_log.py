@@ -58,6 +58,12 @@ Categories
 ``clock_step``  — The disciplined timestamp clock detected a capture
                   hole (device stall / drop burst) and stepped forward
                   across it between recording events. Logged per step.
+``gui_stall``   — The GUI thread stopped servicing events for longer
+                  than the watchdog threshold (window frozen), with the
+                  GUI thread's stack at that moment; a second line logs
+                  the stall's duration once it ends. Recording normally
+                  continues on background threads. See
+                  ``chirp/ui/gui_watchdog.py``. Not throttled.
 ``timestamp_divergence`` — A published WAV's ``onset + duration``
                   disagrees with the wall clock beyond the sanity
                   threshold (writer.TIMESTAMP_DIVERGENCE_SEC) — the

@@ -28,7 +28,8 @@ from PyQt5.QtWidgets import QMenu
 
 from chirp.constants import (AMP_DB_EPS, AMP_DB_MAX, AMP_DB_MIN, C,
                              CHUNK_FRAMES)
-from chirp.ui.pg_panel import events_rgba, spec_ytick_key, spec_ytick_list
+from chirp.ui.pg_panel import (PaintTimedLayoutWidget, apply_viewport_backend,
+                               events_rgba, spec_ytick_key, spec_ytick_list)
 
 _INFERNO_LUT = (
     matplotlib.colormaps['inferno'](np.linspace(0.0, 1.0, 256))[:, :3] * 255
@@ -90,18 +91,14 @@ def _display_to_thr(yval, scale):
     return float(np.clip(yval, 0.0, 1.0))
 
 
-class ConfigPlotPanel(pg.GraphicsLayoutWidget):
+class ConfigPlotPanel(PaintTimedLayoutWidget):
     thresholdChanged = pyqtSignal(float)          # linear amplitude threshold
     spectralThresholdChanged = pyqtSignal(float)  # entropy threshold
     ampScaleChanged = pyqtSignal(str)             # 'linear' | 'log'
 
-    def __init__(self, parent=None, *, use_opengl: bool = True):
+    def __init__(self, parent=None, *, use_opengl: bool = False):
         super().__init__(parent)
-        if use_opengl:
-            try:
-                pg.setConfigOptions(useOpenGL=True, antialias=False)
-            except Exception:
-                pass
+        apply_viewport_backend(self, use_opengl)
         self.setBackground(C['base'])
         # Recognition color — drawn as a rectangle around the whole panel
         # (spectrogram + amplitude + events) via the QGraphicsView frame.

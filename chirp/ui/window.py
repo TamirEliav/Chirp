@@ -84,20 +84,27 @@ class ChirpWindow(QMainWindow):
         # 1..rows) before the next; 'row' fills across the top row first.
         # Persisted in the view_mode config section.
         self._vm_fill_order = DEFAULT_VIEW_MODE['fill_order']
-        # Phase 4: view-mode grid is rendered by pyqtgraph/OpenGL. Built
-        # lazily on first entry; swapped into the central scroll area in
-        # place of the config panel. Set to use software rendering in
-        # headless tests via ``_pg_use_opengl``.
+        # Phase 4: view-mode grid is rendered by pyqtgraph. Built lazily
+        # on first entry; swapped into the central scroll area in place
+        # of the config panel.
         self._pg_grid = None
-        self._pg_use_opengl = True
-        # Remote-desktop rendering resilience: an RDP attach swaps the
-        # display driver out from under live OpenGL contexts, which is
-        # what actually froze the app under Windows Remote Desktop
-        # (AnyDesk merely mirrors the console session, so it never hit
-        # this). ``_pg_use_opengl`` stays the CONFIGURED value (what the
-        # user saved); ``_gl_effective`` clamps it to raster whenever a
-        # remote session is (or becomes) active. Mid-run transitions are
-        # tracked via WM_WTSSESSION_CHANGE (see nativeEvent).
+        # Render backend (config ``view_mode.renderer``). RASTER by
+        # default since v3.9.2 — OpenGL is what froze Chirp under
+        # AnyDesk: every GL viewport makes the GUI thread wait one
+        # display refresh per frame (measured: 8 view tiles = 124 ms per
+        # frame vs 20 ms raster, against a 50 ms tick), and a remote
+        # viewer's display churn (capture, monitor asleep, resolution /
+        # virtual-display changes, lock screen) stretches or wedges that
+        # wait. Raster measured equal in config mode and ~6x faster in
+        # the grid, and has no GL context to lose. OpenGL stays
+        # available as an opt-in (⚙ Advanced → DISPLAY RENDERING).
+        self._pg_use_opengl = False
+        # Remote-desktop rendering resilience (only matters when OpenGL
+        # is opted in): an RDP attach swaps the display driver out from
+        # under live OpenGL contexts. ``_pg_use_opengl`` stays the
+        # CONFIGURED value; ``_gl_effective`` clamps it to raster
+        # whenever a Windows remote session is (or becomes) active.
+        # Mid-run transitions arrive via WM_WTSSESSION_CHANGE.
         self._remote_display_active = _is_remote_session()
         if self._remote_display_active:
             print('[Chirp] Windows remote session detected — rendering '
@@ -162,6 +169,18 @@ class ChirpWindow(QMainWindow):
         self._timer.setInterval(ANIMATION_INTERVAL)
         self._timer.timeout.connect(self._update_plot)
         self._timer.start()
+
+        # GUI-stall watchdog: logs ``gui_stall`` (with the GUI thread's
+        # stack) if the window stops servicing events, so any future
+        # freeze leaves evidence instead of a guess. Fed by its own
+        # timer — the plot timer is legitimately stopped during loads.
+        from chirp.ui.gui_watchdog import GuiStallWatchdog
+        self._gui_watchdog = GuiStallWatchdog()
+        self._gui_heartbeat = QTimer(self)
+        self._gui_heartbeat.setInterval(1000)
+        self._gui_heartbeat.timeout.connect(self._gui_watchdog.heartbeat)
+        self._gui_heartbeat.start()
+        self._gui_watchdog.start()
 
         # Seed the initial state from the startup preference (empty /
         # last / pinned file). Runs after the timer exists because a
@@ -258,6 +277,9 @@ class ChirpWindow(QMainWindow):
             on = self._gl_effective
             import pyqtgraph as pg
             pg.setConfigOptions(useOpenGL=on)
+            grid = getattr(self, '_pg_grid', None)
+            if grid is not None:
+                grid.set_use_opengl(on)
             for gv in self.findChildren(pg.GraphicsView):
                 try:
                     gv.useOpenGL(on)
@@ -2621,7 +2643,7 @@ class ChirpWindow(QMainWindow):
             view_mode={
                 'columns':      self._vm_n_cols,
                 'panel_height': self._vm_panel_height,
-                'use_opengl':   self._pg_use_opengl,
+                'renderer':     'opengl' if self._pg_use_opengl else 'raster',
                 'active_only':  self._vm_active_only,
                 'fill_order':   self._vm_fill_order,
             },
@@ -2944,6 +2966,27 @@ class ChirpWindow(QMainWindow):
         env_form.addWidget(hint_env, er, 0, 1, 2)
         v.addWidget(env_box)
 
+        # ── Display rendering ─────────────────────────────────────────
+        gfx_box = QGroupBox('DISPLAY RENDERING')
+        gfx_form = QGridLayout(gfx_box)
+        chk_gl = QCheckBox('Use OpenGL (GPU) for the plots — not recommended')
+        chk_gl.setChecked(bool(getattr(self, '_pg_use_opengl', False)))
+        gfx_form.addWidget(chk_gl, 0, 0, 1, 2)
+        hint_gl = QLabel(
+            'Off (default) = software rendering, which is the robust\n'
+            'choice for a machine you reach over AnyDesk, TeamViewer or\n'
+            'Remote Desktop. OpenGL makes the window wait on the display\n'
+            'for every plot it draws, so under a remote viewer (or with\n'
+            'the monitor asleep, or after a resolution change) the window\n'
+            'can freeze; measured here it was also slower, not faster —\n'
+            'equal in Config mode, ~6x slower with 8 View-mode tiles.\n'
+            'Inside a Windows Remote Desktop session OpenGL is suspended\n'
+            'automatically either way. Applies immediately; recording is\n'
+            'never affected.')
+        hint_gl.setStyleSheet(f'color: {C["subtext"]};')
+        gfx_form.addWidget(hint_gl, 1, 0, 1, 2)
+        v.addWidget(gfx_box)
+
         def _sync_env_enabled():
             sb_env_cut.setEnabled(cb_env.currentData() == 'rectify')
         cb_env.currentIndexChanged.connect(lambda _i: _sync_env_enabled())
@@ -2987,6 +3030,10 @@ class ChirpWindow(QMainWindow):
             'envelope_cutoff_hz': env_cutoff,
         })
         self._zero_high_since.clear()
+        want_gl = bool(chk_gl.isChecked())
+        if want_gl != bool(getattr(self, '_pg_use_opengl', False)):
+            self._pg_use_opengl = want_gl
+            self._apply_render_backend()
         self._mark_dirty()
 
     def _open_startup_prefs(self):
@@ -3139,7 +3186,7 @@ class ChirpWindow(QMainWindow):
         # even if the on-disk file had garbage).
         self._vm_n_cols = view_mode['columns']
         self._vm_panel_height = view_mode['panel_height']
-        self._pg_use_opengl = bool(view_mode.get('use_opengl', True))
+        self._pg_use_opengl = view_mode.get('renderer', 'raster') == 'opengl'
         self._vm_active_only = bool(view_mode.get('active_only', True))
         self._vm_fill_order = view_mode.get('fill_order', 'column')
         # Drop any grid built with the previous OpenGL setting so it is
@@ -4605,14 +4652,8 @@ class ChirpWindow(QMainWindow):
             t0 = time.perf_counter()
             self._refresh_view()
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            self._view_render_ema = (0.7 * self._view_render_ema + 0.3 * dt_ms
-                                     if self._view_render_ema else dt_ms)
-            target = ANIMATION_INTERVAL * 0.5  # keep render duty <= ~50%
-            if self._view_render_ema > target:
-                self._view_skip = min(
-                    3, int(math.ceil(self._view_render_ema / target)) - 1)
-            else:
-                self._view_skip = 0
+            self._view_render_ema, self._view_skip = _frame_skip_update(
+                self._view_render_ema, dt_ms + _consume_paint_ms())
             self._view_skip_left = self._view_skip
             self._update_plot_err_count = 0
             return
@@ -4649,14 +4690,8 @@ class ChirpWindow(QMainWindow):
                 self._sidebar.update_item_amp(
                     i, self._entities[i].get_mini_amplitude())
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            self._cfg_render_ema = (0.7 * self._cfg_render_ema + 0.3 * dt_ms
-                                    if self._cfg_render_ema else dt_ms)
-            target = ANIMATION_INTERVAL * 0.5  # keep render duty <= ~50%
-            if self._cfg_render_ema > target:
-                self._cfg_skip = min(
-                    3, int(math.ceil(self._cfg_render_ema / target)) - 1)
-            else:
-                self._cfg_skip = 0
+            self._cfg_render_ema, self._cfg_skip = _frame_skip_update(
+                self._cfg_render_ema, dt_ms + _consume_paint_ms())
             self._cfg_skip_left = self._cfg_skip
 
         # 5. Update day count label if ref date active
@@ -4729,6 +4764,13 @@ class ChirpWindow(QMainWindow):
                 return
 
         self._timer.stop()
+        # Teardown can block the GUI thread for a while (writer drain);
+        # that is not a freeze worth logging.
+        try:
+            self._gui_heartbeat.stop()
+            self._gui_watchdog.stop()
+        except Exception:
+            pass
 
         # #56: close-event teardown used to run bare `stop_acq` /
         # `close` / writer-drain calls — one exception from any of
@@ -4856,6 +4898,29 @@ class ChirpWindow(QMainWindow):
         super().closeEvent(event)
 
 
+def _consume_paint_ms() -> float:
+    """Plot paint time (ms) since the last call — see
+    ``chirp.ui.pg_panel.consume_paint_ms``. Never raises."""
+    try:
+        from chirp.ui.pg_panel import consume_paint_ms
+        return float(consume_paint_ms())
+    except Exception:
+        return 0.0
+
+
+def _frame_skip_update(ema_ms: float, frame_ms: float) -> tuple[float, int]:
+    """Audio-priority frame-skip step: fold one frame's GUI-thread cost
+    (update + paint, ms) into the EMA and return ``(ema, skip)`` where
+    ``skip`` is how many following ticks to drop (0 = full rate, max 3 =
+    ~1/4 rate). The target keeps render duty <= ~50% of the tick so the
+    capture callbacks and ingest threads keep the GIL."""
+    ema = 0.7 * ema_ms + 0.3 * frame_ms if ema_ms else frame_ms
+    target = ANIMATION_INTERVAL * 0.5
+    if ema > target:
+        return ema, min(3, int(math.ceil(ema / target)) - 1)
+    return ema, 0
+
+
 def _is_remote_session() -> bool:
     """True when this process runs inside a Windows remote-desktop
     session (``GetSystemMetrics(SM_REMOTESESSION)``). RDP swaps the
@@ -4874,11 +4939,37 @@ def _is_remote_session() -> bool:
 # ──────────────────────────────────────────────────────────────────────────────
 # main
 # ──────────────────────────────────────────────────────────────────────────────
-def _log_opengl_status():
-    """Print whether OpenGL is enabled and which renderer the driver
-    provides, so the user can tell hardware GPU (e.g. 'NVIDIA ...') from a
-    software fallback ('GDI Generic', 'llvmpipe', or an ANGLE/Direct3D
-    string). Best-effort — never raises. Requires a live QApplication."""
+def _disable_gl_vsync() -> None:
+    """Make every OpenGL context Chirp might create swap without waiting
+    for vertical sync. Must run BEFORE the QApplication / any context
+    exists. With vsync on, each OpenGL plot viewport blocked the GUI
+    thread for a whole display refresh on every frame — measured on an
+    RTX A4500: 8 view-mode tiles 124 ms/frame, 36 ms with this. Irrelevant
+    (and harmless) under the default raster backend, which has no GL
+    context at all; this is for users who opt into OpenGL."""
+    try:
+        from PyQt5.QtGui import QSurfaceFormat
+        fmt = QSurfaceFormat.defaultFormat()
+        fmt.setSwapInterval(0)
+        QSurfaceFormat.setDefaultFormat(fmt)
+    except Exception:
+        pass
+
+
+def _log_opengl_status(win=None):
+    """Print the render backend in use and, when it is OpenGL, which
+    renderer the driver provides, so the user can tell hardware GPU (e.g.
+    'NVIDIA ...') from a software fallback ('GDI Generic', 'llvmpipe', or
+    an ANGLE/Direct3D string). Under the default raster backend no GL
+    context is created at all — probing one would touch the very driver
+    path raster exists to avoid. Best-effort — never raises. Requires a
+    live QApplication."""
+    if win is not None and not getattr(win, '_gl_effective', False):
+        why = ('Windows remote session' if getattr(
+                   win, '_remote_display_active', False)
+               and getattr(win, '_pg_use_opengl', False) else 'configured')
+        print(f'[Chirp] rendering: raster (software, {why}) — OpenGL off')
+        return
     try:
         import pyqtgraph as pg
         enabled = bool(pg.getConfigOption('useOpenGL'))
@@ -4924,6 +5015,7 @@ def _app_icon_path() -> str | None:
 
 
 def main():
+    _disable_gl_vsync()
     app = QApplication(sys.argv)
     app.setStyleSheet(QSS)
     icon_path = _app_icon_path()
@@ -4931,7 +5023,7 @@ def main():
         from PyQt5.QtGui import QIcon
         app.setWindowIcon(QIcon(icon_path))
     win = ChirpWindow()
-    _log_opengl_status()
+    _log_opengl_status(win)
     win.showMaximized()
     sys.exit(app.exec_())
 

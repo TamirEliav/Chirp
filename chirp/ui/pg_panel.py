@@ -1,8 +1,8 @@
 """pyqtgraph-based stream visualization (redesign Phase 4).
 
 Renders one RecordingEntity's spectrogram + amplitude envelope (+ optional
-raw waveform and spectral-entropy trace) using pyqtgraph with an
-OpenGL-accelerated viewport. This replaces the matplotlib FigureCanvas
+raw waveform and spectral-entropy trace) using pyqtgraph (raster
+viewport by default; OpenGL opt-in). This replaces the matplotlib FigureCanvas
 render path; the wins over the old renderer:
 
   * The colormap is applied by a Qt/GPU lookup table (``setLookupTable`` +
@@ -21,6 +21,8 @@ the DSP/ingest side is involved either way.
 """
 
 from __future__ import annotations
+
+import time
 
 import matplotlib
 import numpy as np
@@ -41,6 +43,59 @@ pg.setConfigOption('imageAxisOrder', 'row-major')
 
 # Empty cell in the detect/record strip (Catppuccin surface0).
 EVENTS_BG = np.array([49, 50, 68, 255], dtype=np.ubyte)
+
+
+# ── Render backend + paint-cost accounting ────────────────────────────────────
+
+def apply_viewport_backend(view, use_opengl: bool) -> None:
+    """Give one pyqtgraph GraphicsView exactly the viewport asked for.
+
+    Deliberately per-widget rather than via ``pg.setConfigOptions``: the
+    global option is read inside ``GraphicsView.__init__``, so flipping
+    it *after* ``super().__init__`` (what the panels used to do) left the
+    first panel ever built on raster and every later one on OpenGL,
+    whatever the caller passed. Raster is the default backend — see
+    ``chirp.config.schema.RENDERERS`` for why. Never raises.
+    """
+    try:
+        view.useOpenGL(bool(use_opengl))
+    except Exception:
+        pass
+
+
+#: Wall time (ms) spent inside plot paint events since the last
+#: :func:`consume_paint_ms`. GUI-thread only (paint events and the UI
+#: tick both run there), so no lock.
+_paint_ms_accum = 0.0
+
+
+def consume_paint_ms() -> float:
+    """Return and reset the accumulated plot paint time.
+
+    The window's adaptive frame-skip used to time only the Python
+    ``setData`` side of a frame. The paint itself runs later, from the
+    event loop, so its cost — the dominant part, and the part that blew
+    up under OpenGL (one display refresh per viewport per frame) — was
+    invisible and the throttle never backed off while the GUI thread
+    drowned. The tick now adds this figure to its own measurement.
+    """
+    global _paint_ms_accum
+    v = _paint_ms_accum
+    _paint_ms_accum = 0.0
+    return v
+
+
+class PaintTimedLayoutWidget(pg.GraphicsLayoutWidget):
+    """GraphicsLayoutWidget whose paint events are timed into
+    :func:`consume_paint_ms`. Base of every live plot panel."""
+
+    def paintEvent(self, ev):
+        global _paint_ms_accum
+        t0 = time.perf_counter()
+        try:
+            return super().paintEvent(ev)
+        finally:
+            _paint_ms_accum += (time.perf_counter() - t0) * 1000.0
 
 
 def _amp_to_display(buf: np.ndarray, scale: str) -> np.ndarray:
@@ -131,24 +186,17 @@ def _decimate_max(y: np.ndarray, max_cols: int) -> np.ndarray:
 _MAX_ENV_COLS = 2048  # view-mode tiles are small; 2k columns is plenty
 
 
-class StreamPlotPanel(pg.GraphicsLayoutWidget):
+class StreamPlotPanel(PaintTimedLayoutWidget):
     """A vertically-stacked spectrogram + amplitude view for one entity.
 
     Call :meth:`update_from_entity` on a timer to refresh. Construction is
     headless-safe (no OpenGL required); pass ``use_opengl=False`` in tests.
     """
 
-    def __init__(self, parent=None, *, use_opengl: bool = True,
+    def __init__(self, parent=None, *, use_opengl: bool = False,
                  show_waveform: bool = False):
         super().__init__(parent)
-        if use_opengl:
-            # OpenGL viewport for GPU-accelerated blitting. Antialiasing
-            # off — it's costly and unnecessary for spectrogram pixels.
-            try:
-                pg.setConfigOptions(useOpenGL=True, antialias=False)
-                import pyqtgraph.opengl  # noqa: F401  (ensures GL available)
-            except Exception:
-                pass
+        apply_viewport_backend(self, use_opengl)
         self.setBackground(C['base'])
         self._show_waveform = show_waveform
 

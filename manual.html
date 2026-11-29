@@ -1607,15 +1607,29 @@ python chirp.py</code></pre>
     log line) while handling the reconnect yourself with Stop&nbsp;Acq &rarr; Start&nbsp;Acq.
   </p>
 
-  <h3>Display rendering in remote sessions (built in)</h3>
+  <h3>Display rendering &amp; AnyDesk / TeamViewer (built in)</h3>
   <p>
-    Windows Remote Desktop replaces the display driver for the duration of the session, which
-    breaks live OpenGL rendering (the historical cause of Chirp appearing frozen when viewed over
-    RDP). Chirp handles this automatically: when it starts inside a remote session &mdash; or when
-    an RDP session attaches mid-run &mdash; every plot switches to software (raster) rendering,
-    and OpenGL is restored when the console session comes back. Screen-mirroring tools such as
-    AnyDesk or TeamViewer mirror the console session and are unaffected. No configuration is
-    required.
+    Since v3.9.2 Chirp draws its plots with <strong>software (raster) rendering by default</strong>.
+    Earlier versions used one OpenGL viewport per plot, and that is what made the window freeze when
+    the machine was viewed over AnyDesk: every OpenGL plot makes the window wait for the display's
+    refresh on each frame (measured: 8 View-mode tiles took 124&nbsp;ms per frame against a 50&nbsp;ms
+    update tick, versus 20&nbsp;ms in raster), and whatever a remote viewer does to the display
+    &mdash; capturing it, waking a sleeping monitor, changing the resolution, switching to the lock
+    screen &mdash; stretches or stalls that wait. Raster has no such wait and nothing to lose when
+    the display changes; it measured as fast or faster in every layout. Existing configuration files
+    switch to raster automatically (the old <code>use_opengl</code> entry is ignored).
+  </p>
+  <p>
+    OpenGL is still available as an opt-in in <strong>&#9881; Advanced &rarr; Display rendering</strong>,
+    but is not recommended for a machine you access remotely. If you do enable it, it is suspended
+    automatically inside a Windows Remote Desktop session (RDP replaces the display driver) and
+    restored when the console session returns.
+  </p>
+  <p>
+    Should the window ever stop responding for more than ~8&nbsp;seconds, <code>chirp_errors.log</code>
+    gets a <code>gui_stall</code> line (with where the program was stuck) and a second line when it
+    recovers. Acquisition and recording run on their own threads and keep going through a frozen
+    window &mdash; don't force-quit Chirp; check the log and the output folder instead.
   </p>
 </section>
 

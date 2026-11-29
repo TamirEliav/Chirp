@@ -58,7 +58,7 @@ class StreamTile(QWidget):
     clear_errors_requested = pyqtSignal(int)
 
     def __init__(self, entity_idx: int, name: str, *,
-                 use_opengl: bool = True, color: str | None = None,
+                 use_opengl: bool = False, color: str | None = None,
                  parent=None):
         super().__init__(parent)
         self.entity_idx = entity_idx
@@ -236,7 +236,7 @@ class MultiStreamGrid(QWidget):
     clear_drops_requested  = pyqtSignal(int)
     clear_errors_requested = pyqtSignal(int)
 
-    def __init__(self, parent=None, *, use_opengl: bool = True):
+    def __init__(self, parent=None, *, use_opengl: bool = False):
         super().__init__(parent)
         self._use_opengl = use_opengl
         self._grid = QGridLayout(self)
@@ -252,6 +252,11 @@ class MultiStreamGrid(QWidget):
         self._hint.setStyleSheet(
             f'color: {C["subtext"]}; font-size: 11pt; padding: 40px;')
         self._hint.hide()
+
+    def set_use_opengl(self, on: bool) -> None:
+        """Render backend for tiles built by later :meth:`rebuild` calls
+        (live tiles are swapped by the window's ``_apply_render_backend``)."""
+        self._use_opengl = bool(on)
 
     def rebuild(self, entities, cols: int | None = None,
                 indices: list[int] | None = None,

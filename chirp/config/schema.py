@@ -11,7 +11,7 @@ Schema shape (current — version 1):
         "view_mode": {
             "columns": int,
             "panel_height": int,
-            "use_opengl": bool,
+            "renderer": "raster" | "opengl",
             "active_only": bool,
             "fill_order": "row" | "column",
         },
@@ -46,10 +46,19 @@ from chirp.recording.entity import RecordingEntity
 
 
 CONFIG_SCHEMA_VERSION = 1
-# ``use_opengl`` (Phase 4) toggles GPU-accelerated view-mode rendering.
-# Added as an optional view_mode key; older files simply omit it and get
-# the default, so no schema version bump is needed.
-DEFAULT_VIEW_MODE = {"columns": 1, "panel_height": 300, "use_opengl": True,
+# ``renderer`` (v3.9.2) picks the pyqtgraph viewport: 'raster' (default,
+# software QPainter) or 'opengl' (one QOpenGLWidget per plot). It replaces
+# the Phase-4 ``use_opengl`` bool, which every config saved since v3.6.1
+# carries as ``true`` — written automatically, never chosen (there was no
+# UI for it). Honouring that legacy value would keep OpenGL on for every
+# existing rig, and OpenGL is what froze the app under AnyDesk: each GL
+# viewport blocks the GUI thread for a display refresh per frame (8 view
+# tiles = 124 ms/frame against a 50 ms tick, measured), and remote-viewer
+# display churn stretches or wedges that wait. Raster measured equal in
+# config mode and ~6x faster in the view grid, so it is the default and
+# the legacy key is accepted (no unknown-key warning) but ignored.
+RENDERERS = ("raster", "opengl")
+DEFAULT_VIEW_MODE = {"columns": 1, "panel_height": 300, "renderer": "raster",
                      "active_only": True, "fill_order": "column"}
 
 # Audio-monitor loopback settings (#7). Previously session-scoped and
@@ -154,7 +163,10 @@ _KNOWN_RECORDING_KEYS: frozenset[str] = frozenset({
 })
 
 _KNOWN_VIEW_MODE_KEYS: frozenset[str] = frozenset({
-    "columns", "panel_height", "use_opengl", "active_only", "fill_order",
+    "columns", "panel_height", "renderer", "active_only", "fill_order",
+    # Legacy (pre-v3.9.2): recognised so old files load without a
+    # warning, deliberately not read — see the RENDERERS comment above.
+    "use_opengl",
 })
 
 _KNOWN_MONITOR_KEYS: frozenset[str] = frozenset(DEFAULT_MONITOR.keys())
@@ -197,6 +209,12 @@ def _migrate(data: dict, warnings: list) -> dict:
 def _normalize_fill_order(value) -> str:
     """Coerce a fill-order value to 'row' or 'column' (default)."""
     return "row" if str(value).lower().startswith("row") else "column"
+
+
+def normalize_renderer(value) -> str:
+    """Coerce a renderer value to 'opengl' or 'raster' (default). Anything
+    unrecognised falls back to raster — the safe backend."""
+    return "opengl" if str(value).strip().lower() == "opengl" else "raster"
 
 
 def parse_audio_settings(data: dict) -> tuple[dict, list[str]]:
@@ -273,7 +291,7 @@ def build_settings_dict(entities: Iterable[RecordingEntity],
         "view_mode": {
             "columns":      vm.get("columns", DEFAULT_VIEW_MODE["columns"]),
             "panel_height": vm.get("panel_height", DEFAULT_VIEW_MODE["panel_height"]),
-            "use_opengl":   bool(vm.get("use_opengl", DEFAULT_VIEW_MODE["use_opengl"])),
+            "renderer":     normalize_renderer(vm.get("renderer", DEFAULT_VIEW_MODE["renderer"])),
             "active_only":  bool(vm.get("active_only", DEFAULT_VIEW_MODE["active_only"])),
             "fill_order":   _normalize_fill_order(vm.get("fill_order", DEFAULT_VIEW_MODE["fill_order"])),
         },
@@ -346,10 +364,15 @@ def load_settings_dict(data: dict) -> tuple[list[RecordingEntity], dict, dict, l
     if unknown_vm:
         warnings.append(
             f"Ignoring unknown view_mode key(s): {', '.join(unknown_vm)}")
+    raw_renderer = vm_raw.get("renderer", DEFAULT_VIEW_MODE["renderer"])
+    if normalize_renderer(raw_renderer) != str(raw_renderer).strip().lower():
+        warnings.append(
+            f"view_mode: unknown renderer {raw_renderer!r} — using 'raster'")
     view_mode = {
         "columns":      vm_raw.get("columns", DEFAULT_VIEW_MODE["columns"]),
         "panel_height": vm_raw.get("panel_height", DEFAULT_VIEW_MODE["panel_height"]),
-        "use_opengl":   bool(vm_raw.get("use_opengl", DEFAULT_VIEW_MODE["use_opengl"])),
+        # Legacy ``use_opengl`` is intentionally NOT consulted.
+        "renderer":     normalize_renderer(raw_renderer),
         "active_only":  bool(vm_raw.get("active_only", DEFAULT_VIEW_MODE["active_only"])),
         "fill_order":   _normalize_fill_order(vm_raw.get("fill_order", DEFAULT_VIEW_MODE["fill_order"])),
     }
