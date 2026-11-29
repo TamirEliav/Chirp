@@ -89,7 +89,7 @@ class ChirpWindow(QMainWindow):
         # of the config panel.
         self._pg_grid = None
         # Render backend (config ``view_mode.renderer``). RASTER by
-        # default since v3.9.2 — OpenGL is what froze Chirp under
+        # default since v3.10.0 — OpenGL is what froze Chirp under
         # AnyDesk: every GL viewport makes the GUI thread wait one
         # display refresh per frame (measured: 8 view tiles = 124 ms per
         # frame vs 20 ms raster, against a 50 ms tick), and a remote

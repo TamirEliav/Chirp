@@ -1,6 +1,6 @@
 """Render backend: raster by default, OpenGL only on explicit opt-in.
 
-Why this matters (v3.9.2): OpenGL viewports are what froze Chirp under
+Why this matters (v3.10.0): OpenGL viewports are what froze Chirp under
 AnyDesk. Every GL plot made the GUI thread wait one display refresh per
 frame (measured on an RTX A4500: 8 view-mode tiles = 124 ms per frame vs
 20 ms raster, against a 50 ms UI tick), and a remote viewer's display

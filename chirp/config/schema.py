@@ -46,7 +46,7 @@ from chirp.recording.entity import RecordingEntity
 
 
 CONFIG_SCHEMA_VERSION = 1
-# ``renderer`` (v3.9.2) picks the pyqtgraph viewport: 'raster' (default,
+# ``renderer`` (v3.10.0) picks the pyqtgraph viewport: 'raster' (default,
 # software QPainter) or 'opengl' (one QOpenGLWidget per plot). It replaces
 # the Phase-4 ``use_opengl`` bool, which every config saved since v3.6.1
 # carries as ``true`` — written automatically, never chosen (there was no
@@ -164,7 +164,7 @@ _KNOWN_RECORDING_KEYS: frozenset[str] = frozenset({
 
 _KNOWN_VIEW_MODE_KEYS: frozenset[str] = frozenset({
     "columns", "panel_height", "renderer", "active_only", "fill_order",
-    # Legacy (pre-v3.9.2): recognised so old files load without a
+    # Legacy (pre-v3.10.0): recognised so old files load without a
     # warning, deliberately not read — see the RENDERERS comment above.
     "use_opengl",
 })

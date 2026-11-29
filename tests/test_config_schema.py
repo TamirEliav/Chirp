@@ -69,7 +69,7 @@ def test_unknown_renderer_falls_back_to_raster_with_warning():
 def test_empty_config_roundtrip():
     data = build_settings_dict([], view_mode={"columns": 3, "panel_height": 250})
     assert data["version"] == CONFIG_SCHEMA_VERSION
-    # renderer (v3.9.2) defaults to raster, active_only (v3.3.0) to True
+    # renderer (v3.10.0) defaults to raster, active_only (v3.3.0) to True
     # when the caller doesn't set them.
     assert data["view_mode"] == {"columns": 3, "panel_height": 250,
                                  "renderer": "raster", "active_only": True,
