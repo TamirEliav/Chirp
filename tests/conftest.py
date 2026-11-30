@@ -34,3 +34,23 @@ def _disable_timestamp_divergence_check(monkeypatch):
     tests/test_timestamp_divergence.py re-enables it locally."""
     from chirp.recording import writer
     monkeypatch.setattr(writer, 'TIMESTAMP_DIVERGENCE_SEC', None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_startup_prefs(monkeypatch, tmp_path_factory):
+    """Never read or write this machine's real startup preferences.
+
+    ``chirp.config.startup`` keeps them in QSettings (the registry on
+    Windows). A developer machine may have auto-start set to recording —
+    a test that reached ``_apply_startup_config`` would then start
+    acquisition for real — and every config load in a test would
+    overwrite the real 'last used configuration'. Each test gets its own
+    throwaway INI file instead."""
+    from chirp.config import startup
+    ini = tmp_path_factory.mktemp('qsettings') / 'chirp.ini'
+
+    def _settings():
+        from PyQt5.QtCore import QSettings
+        return QSettings(str(ini), QSettings.IniFormat)
+
+    monkeypatch.setattr(startup, '_settings', _settings)
