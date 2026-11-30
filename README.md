@@ -4,7 +4,7 @@
 
 Chirp is a desktop application for multi-stream audio monitoring, visualization, and threshold-triggered recording. It was designed with bioacoustics research in mind but works for any audio analysis task.
 
-![Version](https://img.shields.io/badge/Version-v3.10.0-orange) ![Python](https://img.shields.io/badge/Python-3.11+-blue) ![PyQt5](https://img.shields.io/badge/GUI-PyQt5%20%2B%20pyqtgraph-green) ![License](https://img.shields.io/badge/License-MIT-yellow)
+![Version](https://img.shields.io/badge/Version-v3.11.0-orange) ![Python](https://img.shields.io/badge/Python-3.11+-blue) ![PyQt5](https://img.shields.io/badge/GUI-PyQt5%20%2B%20pyqtgraph-green) ![License](https://img.shields.io/badge/License-MIT-yellow)
 
 ---
 
@@ -113,10 +113,16 @@ Chirp is a desktop application for multi-stream audio monitoring, visualization,
 - **Clock audit log** (`chirp_clock_log.csv`, one row/min/stream) pairs the capture sample index with the derived time and the raw system clock, so any filename timestamp can be verified — or corrected — offline after a long experiment
 - `scripts/check_clock_log.py` audits that log for **lost** samples — audio the driver never delivered, which no in-app counter can see: it compares how fast the sample index advances against the wall clock, where a healthy capture agrees to within crystal difference (tens of ppm)
 
+### Unattended Rigs: Down Alerts & Auto-Start
+- **Heartbeat (♥ Heartbeat)** — a dead-man's switch on [healthchecks.io](https://healthchecks.io) (free tier, or self-hosted Healthchecks). While Chirp is alive and recording it pings your check every minute; if Windows restarts, the PC loses power or network, or Chirp crashes or freezes, the pings stop and healthchecks.io notifies you by email, phone app, Slack, etc.
+- **One check per person** — each check watches **all streams** or a chosen subset (e.g. streams 1–3 for you, 4–5 for a colleague). A crash silences every check; a stream problem that lasts (acquisition or recording stopped, device lost, inserted silence, output drive nearly full, a WAV write failure) fails only the checks watching that stream, with the reason in the message
+- **Auto-start on launch** (⚙ Startup) — off / acquisition / acquisition + recording, so a rig that Windows restarted resumes recording without anyone at the keyboard. It only runs after a successful config load, and a stream whose saved input device is missing is held back rather than recording from the wrong microphone
+- Both are saved **on the computer**, not in the config file, so copying a config to another rig never makes it ping your checks or start recording by itself
+
 ### Error Logging
 - Every pipeline failure surfaced by the sidebar `S` / `D` / `!` indicators is also written to a plain-text log file (`chirp_errors.log`) in the folder Chirp is launched from
 - Each line carries an ISO timestamp, the category, the stream name, and (where applicable) the WAV file path involved — so any indicator can be traced back to a precise event
-- Categories: `ring_overrun` (capture ring overrun), `os_drop` (PortAudio overflow), `underflow` (PortAudio inserted zero samples into the captured audio), `zero_run` (exact-zero runs found in the captured signal — inserted silence with no PortAudio flag), `ingest` (DSP-thread exceptions, with a short traceback), `open` (capture / WAV open failure), `wav_writer` (writer-pool failure, with target folder), `saturation` (one line per finished WAV that contained clipping, with the full path), `clock_step` (timestamp clock jumped a capture hole), `timestamp_divergence` (published WAV's timestamp disagrees with the wall clock, with the full path)
+- Categories: `ring_overrun` (capture ring overrun), `os_drop` (PortAudio overflow), `underflow` (PortAudio inserted zero samples into the captured audio), `zero_run` (exact-zero runs found in the captured signal — inserted silence with no PortAudio flag), `ingest` (DSP-thread exceptions, with a short traceback), `open` (capture / WAV open failure), `wav_writer` (writer-pool failure, with target folder), `saturation` (one line per finished WAV that contained clipping, with the full path), `clock_step` (timestamp clock jumped a capture hole), `timestamp_divergence` (published WAV's timestamp disagrees with the wall clock, with the full path), `heartbeat` (a healthchecks.io check started or stopped reporting a problem, or became unreachable — never the URL), `auto_start` (what the startup auto-start started, held back or failed to start)
 - All disk logging happens on a dedicated background thread — realtime and DSP threads only enqueue a record, so logging can never stall the audio pipeline
 - High-frequency categories (`ring_overrun`, `os_drop`, `underflow`, `zero_run`) are throttled to one entry per stream per second; cumulative counts are stamped on each line
 - Saturation is logged **per file**, not per sample — one line per WAV that clipped — so the log stays compact even on noisy inputs
