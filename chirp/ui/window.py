@@ -182,6 +182,12 @@ class ChirpWindow(QMainWindow):
         self._gui_heartbeat.start()
         self._gui_watchdog.start()
 
+        # Off-machine dead-man's switch (healthchecks.io). Started after
+        # the plot timer exists — the timer is what publishes the health
+        # snapshot the pinger reads, and a pinger with no fresh snapshot
+        # deliberately stays silent.
+        self._init_heartbeat()
+
         # Seed the initial state from the startup preference (empty /
         # last / pinned file). Runs after the timer exists because a
         # config load stops and restarts it. Always leaves at least one
@@ -1164,6 +1170,11 @@ class ChirpWindow(QMainWindow):
         self._btn_load    = QPushButton('\U0001f4c2 Load')
         self._btn_startup = QPushButton('⚙ Startup')
         self._btn_advanced = QPushButton('⚙ Advanced')
+        self._btn_heartbeat = QPushButton('♥ Heartbeat: off')
+        self._btn_heartbeat.setToolTip(
+            'Heartbeat pings to healthchecks.io — get notified when this '
+            'rig stops recording (crash, Windows restart, power loss, '
+            'device lost). Click to configure.')
         self._btn_advanced.setToolTip(
             'Capture engine tuning (buffer sizes) and inserted-silence '
             'auto-recovery')
@@ -1173,7 +1184,8 @@ class ChirpWindow(QMainWindow):
         self._btn_startup.setToolTip('Choose which configuration Chirp loads at startup '
                                      '(empty / last used / a specific file)')
         for btn in (self._btn_save, self._btn_save_as, self._btn_load,
-                    self._btn_startup, self._btn_advanced):
+                    self._btn_startup, self._btn_advanced,
+                    self._btn_heartbeat):
             btn.setObjectName('btn_browse')
 
         # Width diet: the global QSS gives every button min-width 120px
@@ -1185,9 +1197,10 @@ class ChirpWindow(QMainWindow):
                     self._btn_start_rec, self._btn_stop_rec,
                     self._btn_save, self._btn_save_as,
                     self._btn_load, self._btn_reset, self._btn_startup,
-                    self._btn_advanced):
+                    self._btn_advanced, self._btn_heartbeat):
             btn.setStyleSheet(btn.styleSheet()
                               + 'min-width: 0px; padding: 6px 10px;')
+        self._hb_btn_base_style = self._btn_heartbeat.styleSheet()
 
         btn_g.addWidget(self._btn_start_acq, 0, 0)
         btn_g.addWidget(self._btn_stop_acq,  0, 1)
@@ -1200,7 +1213,8 @@ class ChirpWindow(QMainWindow):
         btn_g.addWidget(self._btn_reset,     4, 1)
         btn_g.addWidget(self._btn_startup,   5, 0)
         btn_g.addWidget(self._btn_advanced,  5, 1)
-        btn_g.addWidget(self._btn_view_mode, 6, 0, 1, 2)
+        btn_g.addWidget(self._btn_heartbeat, 6, 0, 1, 2)
+        btn_g.addWidget(self._btn_view_mode, 7, 0, 1, 2)
         return btn_box
 
     def _build_status_box(self) -> QGroupBox:
@@ -1898,6 +1912,7 @@ class ChirpWindow(QMainWindow):
         self._btn_load    .clicked.connect(self._load_settings)
         self._btn_startup .clicked.connect(self._open_startup_prefs)
         self._btn_advanced.clicked.connect(self._open_advanced_settings)
+        self._btn_heartbeat.clicked.connect(self._open_heartbeat_settings)
         self._btn_view_mode.clicked.connect(self._toggle_view_mode)
 
         # Threshold (hidden spinbox, synced from amplitude graph drag)
@@ -2370,7 +2385,9 @@ class ChirpWindow(QMainWindow):
 
     def _on_item_renamed(self, idx: int, name: str):
         if 0 <= idx < len(self._entities):
+            old = self._entities[idx].name
             self._entities[idx].name = name
+            self._heartbeat_rename_stream(old, name)
             # Keep the monitor-source combo labels in sync with renames.
             self._refresh_monitor_source_combo()
             self._refresh_config_table()
@@ -3035,6 +3052,379 @@ class ChirpWindow(QMainWindow):
             self._pg_use_opengl = want_gl
             self._apply_render_backend()
         self._mark_dirty()
+
+    # ── Heartbeat (healthchecks.io dead-man's switch) ─────────────────
+
+    #: Health snapshots are published at most this often (the plot tick
+    #: is 20 Hz; the pinger reads once a minute).
+    _HB_PUBLISH_SEC = 1.0
+
+    _HB_LEVEL_LABEL = {
+        'off': '♥ Heartbeat: off',
+        'wait': '♥ Heartbeat: starting',
+        'ok': '♥ Heartbeat: OK',
+        'problem': '♥ Heartbeat: PROBLEM',
+        'silent': '♥ Heartbeat: silent',
+        'unreachable': '♥ Heartbeat: no network',
+    }
+
+    def _init_heartbeat(self) -> None:
+        """Build the health publisher + pinger from this machine's saved
+        heartbeat settings and start the pinger thread (which idles when
+        no check is configured)."""
+        from chirp.heartbeat import prefs as _hb_prefs
+        from chirp.heartbeat.health import HealthPublisher
+        from chirp.heartbeat.pinger import HeartbeatPinger
+        self._hb_publisher = HealthPublisher(__version__)
+        self._hb_last_publish = 0.0
+        self._hb_btn_state = None
+        self._hb_pinger = HeartbeatPinger(_hb_prefs.load_settings(),
+                                          self._hb_publisher.snapshot)
+        self._hb_pinger.start()
+        self._refresh_heartbeat_button()
+
+    def _heartbeat_publish(self, force: bool = False) -> None:
+        """UI tick: hand the pinger a fresh health snapshot. This is
+        also the liveness signal — if the GUI thread stops getting here,
+        the snapshot goes stale and the pinger falls silent."""
+        pub = getattr(self, '_hb_publisher', None)
+        if pub is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._hb_last_publish < self._HB_PUBLISH_SEC:
+            return
+        self._hb_last_publish = now
+        from chirp.recording import writer as _w
+        pub.publish(
+            self._entities,
+            zero_limit_pct=float(self._audio_cfg.get('zero_recover_percent',
+                                                     5.0)),
+            write_errors=_w.error_stats(),
+            files_lookup=_w.published_stats)
+        self._refresh_heartbeat_button()
+
+    def _refresh_heartbeat_button(self) -> None:
+        btn = getattr(self, '_btn_heartbeat', None)
+        pinger = getattr(self, '_hb_pinger', None)
+        if btn is None or pinger is None:
+            return
+        level, detail = pinger.summary()
+        state = (level, detail)
+        if state == self._hb_btn_state:
+            return
+        self._hb_btn_state = state
+        btn.setText(self._HB_LEVEL_LABEL.get(level, '♥ Heartbeat'))
+        color = {'ok': C['green'], 'problem': C['peach'],
+                 'silent': C['red'], 'unreachable': C['red']}.get(
+                     level, C['subtext'])
+        btn.setStyleSheet(getattr(self, '_hb_btn_base_style', '')
+                          + f'color: {color};')
+        btn.setToolTip(
+            'Heartbeat pings to healthchecks.io — get notified when this '
+            'rig stops recording (crash, Windows restart, power loss, '
+            'device lost). Click to configure.\n\n' + detail)
+
+    def _heartbeat_rename_stream(self, old: str, new: str) -> None:
+        """Carry a sidebar rename into the checks that name the stream,
+        so a rename doesn't turn into 'not in the loaded configuration'.
+        If another stream still carries the old name, the check keeps
+        it and gains the new one — it was watching both."""
+        pinger = getattr(self, '_hb_pinger', None)
+        if pinger is None or not old or old == new:
+            return
+        import copy
+        from chirp.heartbeat import prefs as _hb_prefs
+        settings = copy.deepcopy(pinger.settings)
+        if any(e.name == old for e in self._entities):
+            changed = False
+            for c in settings.checks:
+                if old in c.streams and new not in c.streams:
+                    c.streams.append(new)
+                    changed = True
+        else:
+            changed = _hb_prefs.rename_stream(settings, old, new)
+        if changed:
+            _hb_prefs.save_settings(settings)
+            pinger.update_settings(settings)
+
+    def _pick_heartbeat_streams(self, parent, current: list) -> list | None:
+        """Sub-dialog: which streams a check watches. Returns the new
+        list ([] = all streams) or None on Cancel."""
+        from PyQt5.QtWidgets import QListWidget, QListWidgetItem
+        dlg = QDialog(parent)
+        dlg.setWindowTitle('Streams watched by this check')
+        v = QVBoxLayout(dlg)
+        chk_all = QCheckBox('All streams (including streams added later)')
+        chk_all.setChecked(not current)
+        v.addWidget(chk_all)
+        lst = QListWidget()
+        names: list[str] = []
+        for e in self._entities:
+            if e.name not in names:
+                names.append(e.name)
+        for n in current:
+            if n not in names:
+                names.append(n)
+        present = {e.name for e in self._entities}
+        for n in names:
+            label = n if n in present else f'{n}   (not in this configuration)'
+            it = QListWidgetItem(label)
+            it.setData(Qt.UserRole, n)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if n in current else Qt.Unchecked)
+            lst.addItem(it)
+        v.addWidget(lst)
+        hint = QLabel('A stream switched Off in the sidebar is never '
+                      'reported on —\nthat is also how to pause one '
+                      'stream without alerts.')
+        hint.setStyleSheet(f'color: {C["subtext"]};')
+        v.addWidget(hint)
+        chk_all.toggled.connect(lambda on: lst.setEnabled(not on))
+        lst.setEnabled(not chk_all.isChecked())
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        v.addWidget(bb)
+        if dlg.exec_() != QDialog.Accepted:
+            return None
+        if chk_all.isChecked():
+            return []
+        return [lst.item(i).data(Qt.UserRole) for i in range(lst.count())
+                if lst.item(i).checkState() == Qt.Checked]
+
+    @staticmethod
+    def _hb_streams_label(streams: list) -> str:
+        if not streams:
+            return 'All streams'
+        text = ', '.join(streams)
+        return text if len(text) <= 40 else f'{len(streams)} streams'
+
+    def _open_heartbeat_settings(self):
+        """Configure the heartbeat checks (per machine, applied on OK)."""
+        import copy
+        from PyQt5.QtWidgets import (QAbstractItemView, QHeaderView,
+                                     QTableWidget, QTableWidgetItem)
+        from chirp.heartbeat import prefs as _hb_prefs
+        from chirp.heartbeat.pinger import send_test_ping
+
+        pinger = getattr(self, '_hb_pinger', None)
+        cur = copy.deepcopy(pinger.settings if pinger is not None
+                            else _hb_prefs.load_settings())
+        status = pinger.status() if pinger is not None else {}
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle('Heartbeat (healthchecks.io)')
+        v = QVBoxLayout(dlg)
+
+        intro = QLabel(
+            'While Chirp is running and recording, it pings each check below '
+            'every minute. If the pings stop — Chirp crashed or froze, Windows '
+            'restarted,\nthe PC lost power or network — the check\'s owner is '
+            'notified by healthchecks.io. A stream problem that lasts (acquisition '
+            'or recording stopped,\ndevice lost, inserted silence, output drive '
+            'nearly full) is reported at once as a failure, with the reason.\n\n'
+            'Setup: create a check at healthchecks.io (Period 1 minute, Grace '
+            '5–10 minutes), copy its ping URL (https://hc-ping.com/…) here.\n'
+            'Add one check per person and pick which streams each one watches. '
+            'Saved on THIS computer, not in the config file.')
+        intro.setStyleSheet(f'color: {C["subtext"]};')
+        v.addWidget(intro)
+
+        table = QTableWidget(0, 5)
+        table.setHorizontalHeaderLabels(
+            ['On', 'Name (whose check)', 'Ping URL', 'Streams', 'Last result'])
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SingleSelection)
+        table.verticalHeader().setVisible(False)
+        hh = table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.Interactive)
+        hh.setSectionResizeMode(2, QHeaderView.Stretch)
+        hh.setSectionResizeMode(3, QHeaderView.Interactive)
+        hh.setSectionResizeMode(4, QHeaderView.Interactive)
+        table.setColumnWidth(1, 150)
+        table.setColumnWidth(3, 170)
+        table.setColumnWidth(4, 220)
+        v.addWidget(table, 1)
+        row_streams: list[list] = []
+
+        def _status_text(check) -> str:
+            s = status.get(check.key())
+            if s is None or s.kind is None:
+                return ''
+            if s.delivered is False:
+                return f'not delivered ({s.detail})'
+            return {'ok': 'OK', 'fail': 'reported a problem',
+                    'withhold': 'withheld'}.get(s.kind, s.kind)
+
+        def _add_row(check):
+            r = table.rowCount()
+            table.insertRow(r)
+            on = QTableWidgetItem()
+            on.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled
+                        | Qt.ItemIsSelectable)
+            on.setCheckState(Qt.Checked if check.enabled else Qt.Unchecked)
+            table.setItem(r, 0, on)
+            table.setItem(r, 1, QTableWidgetItem(check.name))
+            table.setItem(r, 2, QTableWidgetItem(check.url))
+            row_streams.append(list(check.streams))
+            btn = QPushButton(self._hb_streams_label(check.streams))
+            btn.setToolTip('Choose which streams this check watches')
+
+            def _pick(_=False, b=btn):
+                # Find the row by widget: rows shift when one is removed.
+                for rr in range(table.rowCount()):
+                    if table.cellWidget(rr, 3) is b:
+                        got = self._pick_heartbeat_streams(dlg, row_streams[rr])
+                        if got is not None:
+                            row_streams[rr] = got
+                            b.setText(self._hb_streams_label(got))
+                        return
+            btn.clicked.connect(_pick)
+            table.setCellWidget(r, 3, btn)
+            st = QTableWidgetItem(_status_text(check))
+            st.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            table.setItem(r, 4, st)
+
+        for c in cur.checks:
+            _add_row(c)
+
+        row_btns = QHBoxLayout()
+        b_add = QPushButton('Add check')
+        b_del = QPushButton('Remove check')
+        b_test = QPushButton('Test URL')
+        b_test.setToolTip(
+            'Sends a /log event to the selected check, without changing its '
+            'up/down state. healthchecks.io accepts pings to ANY address '
+            '(it never reveals which checks exist), so confirm that a '
+            '"Chirp test ping" event appears in the check\'s log on the '
+            'website. This tests the URL, not the recording.')
+        for b in (b_add, b_del, b_test):
+            row_btns.addWidget(b)
+        row_btns.addStretch(1)
+        v.addLayout(row_btns)
+
+        def _on_add():
+            _add_row(_hb_prefs.HeartbeatCheck(
+                name='', url='', enabled=True, streams=[]))
+            table.selectRow(table.rowCount() - 1)
+            table.editItem(table.item(table.rowCount() - 1, 1))
+
+        def _on_del():
+            r = table.currentRow()
+            if r < 0:
+                return
+            table.removeRow(r)
+            del row_streams[r]
+
+        def _on_test():
+            r = table.currentRow()
+            if r < 0:
+                return
+            url = (table.item(r, 2).text() if table.item(r, 2) else '').strip()
+            cell = table.item(r, 4)
+            cell.setText('testing…')
+            result: dict = {}
+
+            def _work():
+                result['r'] = send_test_ping(url)
+            t = threading.Thread(target=_work, name='chirp-heartbeat-test',
+                                 daemon=True)
+            t.start()
+
+            def _poll():
+                if 'r' not in result:
+                    QTimer.singleShot(100, _poll)
+                    return
+                ok, detail = result['r']
+                try:
+                    cell.setText(('✓ ' if ok else '✗ ') + detail)
+                except RuntimeError:
+                    pass   # dialog closed meanwhile
+            QTimer.singleShot(100, _poll)
+
+        b_add.clicked.connect(_on_add)
+        b_del.clicked.connect(_on_del)
+        b_test.clicked.connect(_on_test)
+
+        timing = QGroupBox('TIMING')
+        tg = QGridLayout(timing)
+        tg.addWidget(QLabel('Ping every:'), 0, 0)
+        sb_int = QDoubleSpinBox()
+        sb_int.setRange(_hb_prefs.INTERVAL_MIN_SEC, _hb_prefs.INTERVAL_MAX_SEC)
+        sb_int.setDecimals(0)
+        sb_int.setSingleStep(15)
+        sb_int.setSuffix(' s')
+        sb_int.setValue(cur.interval_sec)
+        tg.addWidget(sb_int, 0, 1)
+        tg.addWidget(QLabel('Report a stream problem after:'), 1, 0)
+        sb_fail = QDoubleSpinBox()
+        sb_fail.setRange(_hb_prefs.FAIL_AFTER_MIN_SEC,
+                         _hb_prefs.FAIL_AFTER_MAX_SEC)
+        sb_fail.setDecimals(0)
+        sb_fail.setSingleStep(30)
+        sb_fail.setSuffix(' s')
+        sb_fail.setValue(cur.fail_after_sec)
+        tg.addWidget(sb_fail, 1, 1)
+        tg.addWidget(QLabel('Output drive nearly full below:'), 2, 0)
+        sb_disk = QDoubleSpinBox()
+        sb_disk.setRange(0.0, _hb_prefs.MIN_FREE_GB_MAX)
+        sb_disk.setDecimals(1)
+        sb_disk.setSingleStep(1.0)
+        sb_disk.setSuffix(' GB')
+        sb_disk.setSpecialValueText('off')
+        sb_disk.setValue(cur.min_free_gb)
+        tg.addWidget(sb_disk, 2, 1)
+        hint_t = QLabel(
+            'Set the check\'s Period on healthchecks.io to at least the ping '
+            'interval. "Report a problem after" lets Chirp fix what it can by\n'
+            'itself first (device reconnect, inserted-silence restart) and is '
+            'also the grace at launch for pressing Start Acq / Start Rec.')
+        hint_t.setStyleSheet(f'color: {C["subtext"]};')
+        tg.addWidget(hint_t, 3, 0, 1, 2)
+        v.addWidget(timing)
+
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        v.addWidget(bb)
+        dlg.resize(980, 560)
+
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        checks = []
+        bad_urls = []
+        for r in range(table.rowCount()):
+            name = (table.item(r, 1).text() if table.item(r, 1) else '').strip()
+            url = (table.item(r, 2).text() if table.item(r, 2) else '').strip()
+            if not name and not url:
+                continue
+            c = _hb_prefs.HeartbeatCheck(
+                name=name, url=url,
+                enabled=table.item(r, 0).checkState() == Qt.Checked,
+                streams=list(row_streams[r]))
+            if c.enabled and not _hb_prefs.is_valid_url(url):
+                bad_urls.append(c.label)
+            checks.append(c)
+        new = _hb_prefs.HeartbeatSettings(
+            checks=checks, interval_sec=float(sb_int.value()),
+            fail_after_sec=float(sb_fail.value()),
+            min_free_gb=float(sb_disk.value()))
+        if not _hb_prefs.save_settings(new):
+            QMessageBox.warning(self, 'Heartbeat',
+                                'Could not save the heartbeat settings on '
+                                'this computer; they apply until Chirp '
+                                'is closed.')
+        if pinger is not None:
+            pinger.update_settings(new)
+        if bad_urls:
+            QMessageBox.warning(
+                self, 'Heartbeat',
+                'These checks have no valid https:// ping URL and will not '
+                'be pinged:\n\n' + '\n'.join(bad_urls))
+        self._hb_btn_state = None
+        self._refresh_heartbeat_button()
 
     def _open_startup_prefs(self):
         """Modal to choose what Chirp loads on startup."""
@@ -4394,6 +4784,14 @@ class ChirpWindow(QMainWindow):
         except Exception:
             pass
 
+        # Heartbeat: publish this tick's stream health for the pinger
+        # thread (throttled to ~1 Hz inside). After the watchdogs above,
+        # so it sees the flags they just latched.
+        try:
+            self._heartbeat_publish()
+        except Exception:
+            pass
+
         # #58: top-level guard around the main display body. The
         # individual sidebar updates above are already try/except'd
         # per-update; everything from here through the end of the slot
@@ -4769,6 +5167,17 @@ class ChirpWindow(QMainWindow):
         try:
             self._gui_heartbeat.stop()
             self._gui_watchdog.stop()
+        except Exception:
+            pass
+        # Heartbeat: one "closed cleanly" /log per reachable check, then
+        # silence. Done before the (possibly long) writer drain so the
+        # bounded wait isn't stacked on top of it. The checks still go
+        # down after their grace period — a closed Chirp is a reason to
+        # look; a planned stop wants the check paused on the service.
+        try:
+            pinger = getattr(self, '_hb_pinger', None)
+            if pinger is not None:
+                pinger.stop(farewell=True)
         except Exception:
             pass
 

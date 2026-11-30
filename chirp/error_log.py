@@ -64,6 +64,12 @@ Categories
                   the stall's duration once it ends. Recording normally
                   continues on background threads. See
                   ``chirp/ui/gui_watchdog.py``. Not throttled.
+``heartbeat``   — A healthchecks.io heartbeat check changed state
+                  (started reporting a problem / healthy again /
+                  withholding pings / unreachable after 3 failures /
+                  reachable again). ``stream`` is the check's name; the
+                  ping URL is never logged. See ``chirp/heartbeat/``.
+                  Not throttled (transitions only).
 ``timestamp_divergence`` — A published WAV's ``onset + duration``
                   disagrees with the wall clock beyond the sanity
                   threshold (writer.TIMESTAMP_DIVERGENCE_SEC) — the

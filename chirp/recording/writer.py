@@ -113,6 +113,35 @@ def clear_saturated_file(stream: str) -> None:
         _last_saturated.pop(str(stream or 'global'), None)
 
 
+# ── Published-file counter (heartbeat) ──────────────────────────────────────
+#
+# The heartbeat ping reports, per stream, how many WAVs have been published
+# this session and when the last one landed — "armed, but nothing written
+# in 9 h" is worth seeing from a phone. Keyed by ``filename_stream`` for
+# the same reason as the saturation registry above. Unlike that registry
+# this one is read, never popped: several checks may report one stream.
+_pub_lock = threading.Lock()
+_published: dict[str, tuple[int, float]] = {}
+
+
+def note_published(stream: str) -> None:
+    """Count one published WAV for ``stream``. Never raises."""
+    try:
+        key = str(stream or 'global')
+        with _pub_lock:
+            n, _ = _published.get(key, (0, 0.0))
+            _published[key] = (n + 1, time.time())
+    except Exception:
+        pass
+
+
+def published_stats(stream: str) -> tuple[int, float | None]:
+    """``(files_published, last_publish_epoch_or_None)`` for ``stream``."""
+    with _pub_lock:
+        n, t = _published.get(str(stream or 'global'), (0, None))
+    return n, t
+
+
 def _sanitize_token(s: str) -> str:
     """#51: Strip filename-hostile characters from a filename token.
 
@@ -315,6 +344,7 @@ def write_wav_sync(buf_snapshot: list, output_dir: str,
         pass
     path = _dedup_target(path)
     os.replace(tmp_path, path)
+    note_published(filename_stream)
     # Only when the caller supplied the onset — the fallback above is
     # now-derived, so its divergence is zero by construction.
     if onset_time is not None:
@@ -548,7 +578,8 @@ class StreamingWavWriter:
             pass
         self.path = _dedup_target(self.path)
         os.replace(self._tmp, self.path)
-        dur = self.frames_written / self.sample_rate if self.sample_rate else 0.0
+        note_published(self.filename_stream)
+        dur =self.frames_written / self.sample_rate if self.sample_rate else 0.0
         _check_timestamp_divergence(self._onset, dur, self.path,
                                     self.filename_stream)
         ch_str = 'stereo' if self.channels == 2 else 'mono'

@@ -25,6 +25,18 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def _isolate_heartbeat_prefs(monkeypatch):
+    """Never read or write this machine's real heartbeat settings.
+
+    They live in QSettings (the registry), and a developer machine may
+    have real healthchecks.io URLs configured — a test that built a
+    ChirpWindow would otherwise start pinging them."""
+    from chirp.heartbeat import prefs
+    monkeypatch.setattr(prefs, 'load_settings', lambda: prefs.HeartbeatSettings())
+    monkeypatch.setattr(prefs, 'save_settings', lambda settings: True)
+
+
+@pytest.fixture(autouse=True)
 def _disable_timestamp_divergence_check(monkeypatch):
     """Disable the publish-time timestamp sanity check by default.
 

@@ -357,6 +357,7 @@
         <li><a href="#amplitude-envelope">Amplitude Envelope</a></li>
       </ul>
     </li>
+    <li><a href="#heartbeat">Heartbeat (Down Alerts)</a></li>
     <li><a href="#inserted-silence">Inserted Silence</a></li>
     <li><a href="#rdp">Remote Desktop (RDP)</a></li>
     <li><a href="#interactions">Mouse &amp; Keyboard</a></li>
@@ -1273,6 +1274,15 @@ python chirp.py</code></pre>
         <td>&mdash;</td>
       </tr>
       <tr>
+        <td><code>heartbeat</code></td>
+        <td>A heartbeat check changed state. Each is logged once: it started reporting a problem
+            (with the reasons), it's healthy again, pings are being withheld because Chirp isn't
+            publishing its status, or 3 pings in a row couldn't be delivered (and when it's
+            reachable again). The stream column is the check's name. The ping URL is never
+            logged. See <a href="#heartbeat">Heartbeat</a>.</td>
+        <td>&mdash;</td>
+      </tr>
+      <tr>
         <td><code>timestamp_divergence</code></td>
         <td>A published WAV's <em>onset&nbsp;+&nbsp;duration</em> disagrees with the wall clock by
             more than 10&nbsp;seconds &mdash; the filename timestamps may be wrong. Logged once per
@@ -1453,6 +1463,99 @@ python chirp.py</code></pre>
     also cost effectively the same to run, so choose on the artifact-versus-delay trade-off rather
     than on performance.
   </div>
+</section>
+
+<!-- 11c2. Heartbeat -->
+<section id="heartbeat">
+  <h2>Heartbeat: Down Alerts (&hearts; Heartbeat)</h2>
+  <p>
+    Every warning inside Chirp needs Chirp to be running to show it. The failures that lose the
+    most audio are the ones it can't report: Windows restarts for a forced update, someone switches
+    the PC off, the power goes, or Chirp crashes or freezes. The <strong>&hearts; Heartbeat</strong>
+    button sets up a <em>dead-man's switch</em> on <a href="https://healthchecks.io">healthchecks.io</a>
+    (free tier; any self-hosted Healthchecks works the same way). While Chirp is alive and recording,
+    it pings each of your checks every minute. If the pings stop, the service notifies the check's
+    owner by email, phone app, Slack and so on. The judging happens off the rig, because a machine
+    that is down can't report it.
+  </p>
+
+  <h3 id="heartbeat-setup">Setting it up</h3>
+  <ol>
+    <li>On healthchecks.io, create a check. Set <strong>Period</strong> to 1&nbsp;minute and
+      <strong>Grace</strong> to 5&ndash;10&nbsp;minutes, then copy its ping URL
+      (<code>https://hc-ping.com/&hellip;</code>).</li>
+    <li>In Chirp, click <strong>&hearts; Heartbeat &rarr; Add check</strong>. Enter a name
+      (whose check it is) and paste the URL.</li>
+    <li>Click <strong>Streams</strong> to choose which streams the check watches: <em>All
+      streams</em> (the default, which includes streams added later) or a named subset.</li>
+    <li>Click <strong>Test URL</strong>. The test sends a log-only event, so it never changes the
+      check's up/down state. healthchecks.io accepts pings to <em>any</em> address, so a typo'd
+      URL also "succeeds". Confirm on the website that a <em>Chirp test ping</em> event appeared,
+      and later that the check turned green.</li>
+  </ol>
+  <p>
+    <strong>Shared rigs:</strong> add one check per person. For example, "Tamir" watches streams
+    1&ndash;3 and "Dana" watches streams 4&ndash;5, each with their own healthchecks.io account
+    and notification channels. A crash or reboot silences every check at once, so everyone hears
+    about it. A problem with one stream only fails the checks that watch that stream. If you just
+    want to know whether Chirp itself is up, give every check <em>All streams</em>.
+  </p>
+
+  <h3 id="heartbeat-signals">What gets reported</h3>
+  <table>
+    <thead><tr><th>Situation</th><th>What the check sees</th></tr></thead>
+    <tbody>
+      <tr><td>Chirp running and every watched stream acquiring and recording</td>
+          <td>A ping every minute (&rarr; <em>up</em>). The ping body lists each stream's state,
+              files written this session and when the last one landed, free disk space, and
+              inserted-silence %.</td></tr>
+      <tr><td>A watched stream stays unhealthy for longer than <em>Report a stream problem
+              after</em> (default 3&nbsp;min): acquisition stopped, recording not armed, device
+              stopped delivering audio, ingest thread died, or inserted silence above the
+              auto-recovery threshold</td>
+          <td>An immediate <strong>fail</strong> (&rarr; <em>down</em>) with the reason, repeated every
+              minute until it clears.</td></tr>
+      <tr><td>A watched stream's output drive is below the free-space limit (default 5&nbsp;GB)</td>
+          <td>Fail, with the free space.</td></tr>
+      <tr><td>A WAV failed to write</td><td>One fail, carrying the error message.</td></tr>
+      <tr><td>A named stream isn't in the loaded configuration (wrong config came up after a
+              reboot?)</td><td>Fail: <em>not in the loaded configuration</em>.</td></tr>
+      <tr><td>Chirp crashed, Windows restarted, PC off, no network</td>
+          <td><strong>Silence</strong>. The check goes down once Period + Grace has passed.</td></tr>
+      <tr><td>Chirp's window frozen for more than 2&nbsp;minutes</td>
+          <td>Silence as well. Chirp deliberately stops pinging when it can't prove it's alive.</td></tr>
+      <tr><td>Chirp closed normally</td>
+          <td>One log event ("closed cleanly"), then silence, so the check still goes down.</td></tr>
+    </tbody>
+  </table>
+  <p>
+    The <em>Report a stream problem after</em> delay lets Chirp fix what it can by itself first
+    (lost-device reconnect, inserted-silence restart). It also gives you time to press
+    Start&nbsp;Acq / Start&nbsp;Rec after launching. A stream switched <strong>Off</strong> in the
+    sidebar is never reported on.
+  </p>
+  <div class="callout tip">
+    <strong>Planned stops.</strong> Before you quit Chirp or stop recording for longer than the
+    grace period, click <em>Pause</em> on the check in healthchecks.io. A paused check stays quiet
+    until the next ping arrives, which then resumes it automatically. To pause one stream only,
+    switch it Off in the sidebar.
+  </div>
+  <div class="callout note">
+    <strong>After a reboot</strong>, Chirp comes back only if Windows starts it. Put a shortcut to
+    Chirp in the Startup folder (<code>shell:startup</code>) and set
+    <strong>&#9881; Startup &rarr; Last used configuration</strong>. Until someone presses
+    Start&nbsp;Acq / Start&nbsp;Rec, the heartbeat reports <em>acquisition stopped</em>, which is
+    the right reminder.
+  </div>
+  <p>
+    The checks are saved <strong>on this computer</strong> (per Windows user), not in the config
+    file. Config files get copied between rigs, and a second rig pinging the first rig's check
+    would hide the first rig's death. A ping URL is also the check's only credential. Renaming a
+    stream in the sidebar updates the checks that name it. The &hearts; button shows the overall
+    state (<em>off / starting / OK / PROBLEM / silent / no network</em>), and its tooltip shows
+    each check's state. Problems and recoveries are logged to <code>chirp_errors.log</code> under
+    the <code>heartbeat</code> category. The URL itself is never logged.
+  </p>
 </section>
 
 <!-- 11d. Inserted Silence -->
