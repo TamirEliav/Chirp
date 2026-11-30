@@ -70,6 +70,12 @@ Categories
                   reachable again). ``stream`` is the check's name; the
                   ping URL is never logged. See ``chirp/heartbeat/``.
                   Not throttled (transitions only).
+``auto_start``  — The per-machine startup auto-start (Startup
+                  Configuration dialog): armed after a successful
+                  startup load, then what it started, what failed to
+                  start, which streams were held because their input
+                  device was missing, or why it was skipped/cancelled.
+                  Not throttled.
 ``timestamp_divergence`` — A published WAV's ``onset + duration``
                   disagrees with the wall clock beyond the sanity
                   threshold (writer.TIMESTAMP_DIVERGENCE_SEC) — the

@@ -415,6 +415,13 @@ class RecordingEntity:
         # PortAudio indices shift when Windows audio endpoints churn.
         self.device_name_hint    = ''
         self.device_hostapi_hint = ''
+        # Set by ``from_dict`` when the config named an input device that
+        # could not be found, so the capture fell back to the system
+        # DEFAULT input. A person sees the load-warning dialog; startup
+        # auto-start reads this instead and refuses to start the stream,
+        # rather than record a whole night from the wrong microphone.
+        # Cleared when a device is chosen explicitly (``change_device``).
+        self.unresolved_device_name = ''
         self.capture_stalled     = False   # latched by check_capture_stalled
         self._stall_wt           = -1      # last observed ring write_total
         self._stall_wt_t         = 0.0     # monotonic time of last advance
@@ -1405,6 +1412,7 @@ class RecordingEntity:
         self.ring.drain_unread()
         self.device_id = device_id
         self.input_source = 'device'
+        self.unresolved_device_name = ''
         self.capture = self._make_capture(channels=channels)
         if not self.capture.valid:
             self.acq_running = False
@@ -2511,6 +2519,9 @@ class RecordingEntity:
                 rec_name = e.name or '<unnamed>'
                 tag = f"[{rec_name}] {wav_warning}"
                 warning = f"{warning}; {tag}" if warning else tag
+
+        if device_id is None and dev_name and e.input_source == 'device':
+            e.unresolved_device_name = dev_name
 
         e.rebuild_freq_mapping()
         return e, warning

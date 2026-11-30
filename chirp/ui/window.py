@@ -2485,7 +2485,10 @@ class ChirpWindow(QMainWindow):
 
     def _on_stop_all_acq(self):
         # Stop applies to every stream — including a disabled one the
-        # user started manually; stopping is always safe.
+        # user started manually; stopping is always safe. A person
+        # pressing Stop during the auto-start grace period also
+        # overrides it.
+        self._cancel_auto_start('Stop All Acq pressed')
         for e in self._entities:
             e.stop_acq()
         self._refresh_transport_ui()
@@ -2497,6 +2500,7 @@ class ChirpWindow(QMainWindow):
         self._refresh_transport_ui()
 
     def _on_stop_all_rec(self):
+        self._cancel_auto_start('Stop All Rec pressed')
         for e in self._entities:
             e.stop_rec()
         self._refresh_transport_ui()
@@ -2766,8 +2770,124 @@ class ChirpWindow(QMainWindow):
                 print(f'[Chirp] startup config not found, starting empty: '
                       f'{path!r}')
         if not loaded:
-            # Empty config (historical default) or fallback.
+            # Empty config (historical default) or fallback. Never
+            # auto-start here: a fresh recording on the default input is
+            # not what the rig was set up to record.
             self._add_recording()
+            if _startup.get_auto_start() != _startup.AUTO_START_OFF:
+                _err_log('auto_start', '',
+                         'auto-start skipped — no startup configuration '
+                         f'was loaded (startup source: {path or "none"})')
+            return
+        self._schedule_auto_start(path)
+
+    # ── Startup auto-start (unattended reboot recovery) ───────────────
+
+    def _schedule_auto_start(self, path: str) -> None:
+        """Arm the per-machine auto-start after a SUCCESSFUL startup
+        load. The start itself is deferred by ``AUTO_START_DELAY_SEC`` so
+        the audio interface has time to come up after a reboot."""
+        from chirp.config import startup as _startup
+        mode = _startup.get_auto_start()
+        if mode == _startup.AUTO_START_OFF:
+            return
+        self._cancel_auto_start(None)
+        delay = float(_startup.AUTO_START_DELAY_SEC)
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(
+            lambda m=mode, p=path: self._run_auto_start(m, p))
+        self._auto_start_timer = timer
+        timer.start(max(0, int(delay * 1000)))
+        what = self._auto_start_label(mode)
+        print(f'[Chirp] auto-start ({what}) in {delay:g} s')
+        _err_log('auto_start', '',
+                 f'{what} scheduled in {delay:g} s after loading "{path}"')
+
+    @staticmethod
+    def _auto_start_label(mode: str) -> str:
+        from chirp.config import startup as _startup
+        return ('acquisition + recording'
+                if mode == _startup.AUTO_START_REC else 'acquisition')
+
+    def _cancel_auto_start(self, reason: str | None) -> None:
+        """Drop a pending auto-start. ``reason`` is logged when an armed
+        start is actually cancelled (None = silent, for re-arming)."""
+        # Read via __dict__: getattr on a ChirpWindow whose Qt base was
+        # never initialised (teardown paths, __new__-built test windows)
+        # raises RuntimeError from sip rather than returning the default.
+        timer = self.__dict__.get('_auto_start_timer')
+        if timer is None:
+            return
+        self._auto_start_timer = None
+        try:
+            was_active = timer.isActive()
+            timer.stop()
+            timer.deleteLater()
+        except Exception:
+            was_active = False
+        if was_active and reason:
+            print(f'[Chirp] auto-start cancelled — {reason}')
+            _err_log('auto_start', '', f'auto-start cancelled — {reason}')
+
+    def _run_auto_start(self, mode: str, path: str) -> None:
+        """Start the enabled streams exactly as Start All Acq (and, in
+        ``recording`` mode, Start All Rec) would, then log one line per
+        outcome. Never raises — this runs unattended from a timer."""
+        from chirp.config import startup as _startup
+        self._auto_start_timer = None
+        what = self._auto_start_label(mode)
+        enabled = [e for e in self._entities if e.stream_enabled]
+        # A stream whose saved device was missing at load fell back to
+        # the system default input. Starting it unattended would record
+        # the wrong microphone with nobody there to notice, so it is
+        # left stopped — and switched off for the bulk start below —
+        # and named in the log instead.
+        held = [e for e in enabled
+                if getattr(e, 'unresolved_device_name', '')]
+        for e in held:
+            msg = (f'not auto-started — input device '
+                   f'{e.unresolved_device_name!r} was not found at launch '
+                   f'(it would have recorded from the default input)')
+            print(f'[Chirp] {e.name}: {msg}')
+            _err_log('auto_start', e.name, msg)
+        try:
+            for e in held:
+                e.stream_enabled = False
+            try:
+                self._on_start_all_acq()
+                if mode == _startup.AUTO_START_REC:
+                    self._on_start_all_rec()
+            finally:
+                for e in held:
+                    e.stream_enabled = True
+        except Exception as exc:
+            print(f'[Chirp] auto-start failed: {exc}')
+            _err_log('auto_start', '',
+                     f'{what} failed — {type(exc).__name__}: {exc}')
+            return
+
+        to_start = [e for e in enabled if e not in held]
+        started = [e for e in to_start if e.acq_running]
+        failed = [e for e in to_start if not e.acq_running]
+        for e in failed:
+            detail = getattr(e, 'last_ingest_error', None) or 'unknown error'
+            _err_log('auto_start', e.name, f'failed to start — {detail}')
+        names = ', '.join(e.name for e in started) or 'none'
+        summary = (f'{what}: started {len(started)}/{len(enabled)} enabled '
+                   f'stream(s) [{names}] from "{path}"')
+        if failed:
+            summary += f'; {len(failed)} failed to start'
+        if held:
+            summary += f'; {len(held)} held (input device not found)'
+        if not enabled:
+            summary += ' — no stream is enabled'
+        warnings = getattr(self, '_last_load_warnings', None) or []
+        if warnings:
+            summary += (f'; the config loaded with {len(warnings)} '
+                        f'warning(s): ' + ' | '.join(warnings[:5]))
+        print(f'[Chirp] auto-start — {summary}')
+        _err_log('auto_start', '', summary)
 
     # ── Advanced (capture engine + auto-recovery) ─────────────────────
 
@@ -3519,10 +3639,42 @@ class ChirpWindow(QMainWindow):
          _startup.MODE_LAST:  rb_last,
          _startup.MODE_FILE:  rb_file}[_startup.get_startup_mode()].setChecked(True)
 
+        # ── Auto-start (per machine) ──────────────────────────────────
+        auto_box = QGroupBox('AUTO-START ON LAUNCH')
+        av = QVBoxLayout(auto_box)
+        auto_row = QHBoxLayout()
+        auto_row.addWidget(QLabel('After the configuration loads, start:'))
+        auto_combo = QComboBox()
+        for label, value in (
+                ('Nothing (press Start yourself)', _startup.AUTO_START_OFF),
+                ('Acquisition', _startup.AUTO_START_ACQ),
+                ('Acquisition + Recording', _startup.AUTO_START_REC)):
+            auto_combo.addItem(label, value)
+        auto_combo.setCurrentIndex(
+            max(0, auto_combo.findData(_startup.get_auto_start())))
+        auto_row.addWidget(auto_combo, 1)
+        av.addLayout(auto_row)
+        auto_help = QLabel(
+            f'For unattended rigs: if Windows restarts the PC (forced '
+            f'update, power loss), Chirp resumes on its own. Starts the '
+            f'enabled streams {_startup.AUTO_START_DELAY_SEC:g} s after a '
+            f'successful load — never after a fallback to an empty '
+            f'configuration, and never on a stream whose input device was '
+            f'not found. Stored on this computer only, not in the config '
+            f'file. Chirp itself must be launched at login (e.g. a shortcut '
+            f'in shell:startup).')
+        auto_help.setWordWrap(True)
+        auto_help.setStyleSheet(f'color: {C["subtext"]};')
+        av.addWidget(auto_help)
+        v.addWidget(auto_box)
+
         def _sync_enabled():
             on = rb_file.isChecked()
             file_edit.setEnabled(on)
             file_btn.setEnabled(on)
+            # Auto-start needs a config to load; with an empty startup
+            # it can never fire, so grey it out (the value is kept).
+            auto_box.setEnabled(not rb_empty.isChecked())
         for rb in (rb_empty, rb_last, rb_file):
             rb.toggled.connect(_sync_enabled)
         _sync_enabled()
@@ -3550,12 +3702,16 @@ class ChirpWindow(QMainWindow):
             mode = _startup.MODE_EMPTY
         _startup.set_startup_mode(mode)
         _startup.set_startup_file(file_edit.text().strip())
+        _startup.set_auto_start(auto_combo.currentData())
 
     def _load_settings(self):
         path, _ = QFileDialog.getOpenFileName(
             self, 'Load Settings', '', 'Chirp Settings (*.json *.chirp);;All Files (*)')
         if not path:
             return
+        # A person loading a different config overrides a pending
+        # startup auto-start (which would otherwise start THIS config).
+        self._cancel_auto_start('another configuration was loaded')
         self._load_settings_from_path(path)
 
     def _load_settings_from_path(self, path: str, *, silent: bool = False) -> bool:
@@ -3708,6 +3864,7 @@ class ChirpWindow(QMainWindow):
         self._mark_clean()  # #11 / c22
         self._timer.start()
 
+        self._last_load_warnings = list(warnings)
         if warnings:
             # Combine schema warnings (unknown keys, version notes,
             # device fallbacks) into one modal. Cap the displayed
@@ -3718,9 +3875,20 @@ class ChirpWindow(QMainWindow):
             body = '\n'.join(f'• {w}' for w in shown)
             if extra > 0:
                 body += f'\n\n…and {extra} more warning(s).'
-            QMessageBox.information(
-                self, 'Settings Loaded with Warnings',
-                f'Settings loaded with {len(warnings)} warning(s):\n\n{body}')
+            title = 'Settings Loaded with Warnings'
+            text = f'Settings loaded with {len(warnings)} warning(s):\n\n{body}'
+            if silent:
+                # Startup load: show the warnings but do NOT block on
+                # them. A modal here holds ``__init__`` (and so the
+                # startup auto-start) until someone clicks OK — on an
+                # unattended rig that Windows just rebooted, nobody will.
+                box = QMessageBox(QMessageBox.Information, title, text,
+                                  QMessageBox.Ok, self)
+                box.setAttribute(Qt.WA_DeleteOnClose)
+                box.setModal(False)
+                box.show()
+            else:
+                QMessageBox.information(self, title, text)
         return True
 
     def _refresh_transport_ui(self):
@@ -5223,6 +5391,7 @@ class ChirpWindow(QMainWindow):
                 return
 
         self._timer.stop()
+        self._cancel_auto_start('window closing')
         # Teardown can block the GUI thread for a while (writer drain);
         # that is not a freeze worth logging.
         try:

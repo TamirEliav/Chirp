@@ -6,6 +6,20 @@ Controls what Chirp loads when it launches:
   - ``last``  : reload the config file that was last saved/loaded
   - ``file``  : always load a specific, user-chosen config file
 
+and, separately, whether to START anything once that config is loaded
+(``startup/auto_start``):
+
+  - ``off``         : load only; a person presses Start (default)
+  - ``acquisition`` : Start All Acq on the enabled streams
+  - ``recording``   : Start All Acq + Start All Rec on the enabled streams
+
+Auto-start exists for unattended rigs that Windows restarts on its own
+(forced updates, power loss): without it Chirp comes back idle and the
+heartbeat reports "acquisition stopped" until someone walks over. It is
+a property of the MACHINE, which is why it lives here and not in the
+config JSON — config files are copied between rigs, and a copied file
+must never make a second rig start recording by itself.
+
 The choice + associated paths live in ``QSettings`` (the registry on
 Windows, a plist/ini elsewhere), independent of any one ``.json`` config
 file — so the preference survives even when no config has ever been
@@ -30,6 +44,18 @@ _APP = 'Chirp'
 _KEY_MODE = 'startup/mode'
 _KEY_FILE = 'startup/file'
 _KEY_LAST = 'startup/last'
+_KEY_AUTO = 'startup/auto_start'
+
+AUTO_START_OFF = 'off'
+AUTO_START_ACQ = 'acquisition'
+AUTO_START_REC = 'recording'      # acquisition + recording
+_VALID_AUTO_START = (AUTO_START_OFF, AUTO_START_ACQ, AUTO_START_REC)
+
+# How long after a successful startup load the auto-start waits. After a
+# reboot the audio interface (USB driver, WDM-KS pins) can still be
+# settling when the login shell launches Chirp; a few seconds of grace
+# costs nothing on a rig that is about to record for days.
+AUTO_START_DELAY_SEC = 5.0
 
 
 def _settings():
@@ -80,6 +106,18 @@ def get_last_config() -> str:
 
 def set_last_config(path: str) -> None:
     _set(_KEY_LAST, path)
+
+
+def get_auto_start() -> str:
+    """What to start after a successful startup load. Anything unknown
+    (an older/newer build's value, a corrupted registry entry) reads as
+    ``off`` — never start recording on a value we don't understand."""
+    mode = _get(_KEY_AUTO, AUTO_START_OFF)
+    return mode if mode in _VALID_AUTO_START else AUTO_START_OFF
+
+
+def set_auto_start(mode: str) -> None:
+    _set(_KEY_AUTO, mode if mode in _VALID_AUTO_START else AUTO_START_OFF)
 
 
 def resolve_startup_path() -> str | None:

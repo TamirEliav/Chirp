@@ -1113,6 +1113,55 @@ python chirp.py</code></pre>
     If the chosen file is missing or fails to load, Chirp falls back to an empty configuration so
     the app always comes up usable.
   </p>
+  <h4 id="auto-start">Auto-start on launch (unattended rigs)</h4>
+  <p>
+    By default Chirp loads its configuration and then waits for someone to press Start. On a rig
+    that runs unattended, that means a PC Windows restarted on its own (a forced IT update, a
+    power cut) comes back idle and records nothing until somebody walks over. The
+    <strong>AUTO-START ON LAUNCH</strong> box in the same dialog closes that gap:
+  </p>
+  <ul>
+    <li><strong>Nothing</strong> &mdash; load only; press Start yourself (the default).</li>
+    <li><strong>Acquisition</strong> &mdash; run <em>Start All Acq</em> automatically.</li>
+    <li><strong>Acquisition + Recording</strong> &mdash; run <em>Start All Acq</em> and
+      <em>Start All Rec</em> automatically.</li>
+  </ul>
+  <p>
+    The start runs 5&nbsp;seconds after the configuration has loaded, so the audio interface has
+    time to come up after a reboot. It acts exactly like the Start All buttons, so streams whose
+    <a href="#sidebar-panel">enable switch</a> is off are skipped. To keep an unattended rig from
+    recording the wrong thing, it holds back in three cases:
+  </p>
+  <ul>
+    <li>It never fires after a <strong>fallback to an empty configuration</strong> (startup set to
+      <em>Empty</em>, or the chosen file missing or unreadable). The box is greyed out while
+      <em>Empty configuration</em> is selected.</li>
+    <li>It does not start a <strong>stream whose saved input device was not found</strong> at
+      launch. Such a stream falls back to the system default input, and recording a whole night
+      from the wrong microphone is worse than not recording.</li>
+    <li>If you press <strong>Stop All Acq</strong> or <strong>Stop All Rec</strong>, or load
+      another configuration, during the 5-second wait, the pending start is cancelled.</li>
+  </ul>
+  <p>
+    If the configuration loads with warnings, the warnings dialog no longer blocks the start: at
+    launch it opens without waiting for a click, so the start goes ahead while it is showing.
+    Every outcome is written to <a href="#error-log"><code>chirp_errors.log</code></a> under the
+    <code>auto_start</code> category: what was started, what failed to start and why, and which
+    streams were held. Check it after a reboot to confirm the rig came back.
+  </p>
+  <p>
+    Like the startup choice, this setting is stored <strong>on this computer only</strong>, never
+    in the configuration file. Configuration files are often copied between rigs, and a copied
+    file must never make another machine start recording by itself.
+  </p>
+  <div class="callout tip">
+    <strong>Launching Chirp at login:</strong> auto-start only helps if Windows starts Chirp after
+    the reboot. Press <kbd>Win</kbd>+<kbd>R</kbd>, type <code>shell:startup</code> and press Enter
+    to open your Startup folder, then put a shortcut to <code>Chirp.exe</code> in it. Set the
+    shortcut's <em>Start in</em> folder to wherever you want <code>chirp_errors.log</code> written.
+    Programs in the Startup folder run only after a user signs in, so an unattended rig also needs
+    Windows set to sign in to that account automatically (ask IT; this is often a managed policy).
+  </div>
   <h3>Device Resolution</h3>
   <p>
     When loading a configuration, Chirp resolves audio devices by name. If an exact match is not
@@ -1289,6 +1338,14 @@ python chirp.py</code></pre>
             affected file with the exact delta; also lights the sidebar
             <span style="color:var(--peach); font-weight:bold">!</span> badge.</td>
         <td>Full path of the affected WAV.</td>
+      </tr>
+      <tr>
+        <td><code>auto_start</code></td>
+        <td>The <a href="#auto-start">startup auto-start</a>: when it was armed, then one summary
+            line naming the streams it started, plus a line per stream that failed to start or
+            was held because its input device was not found. Also logs when it was skipped (no
+            configuration loaded) or cancelled (Stop All, another config loaded, window closed).</td>
+        <td>&mdash;</td>
       </tr>
     </tbody>
   </table>
