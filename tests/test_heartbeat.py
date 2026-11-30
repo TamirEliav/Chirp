@@ -59,6 +59,16 @@ def test_url_validation_is_https_only(url, ok):
     assert prefs.is_valid_url(url) is ok
 
 
+def test_url_problem_messages_and_normalize():
+    assert prefs.url_problem('') == 'the Ping URL is empty'
+    assert 'https://' in prefs.url_problem('http://hc-ping.com/x')
+    assert 'spaces' in prefs.url_problem('https://hc ping.com/x')
+    assert prefs.normalize_url('\ufeff' + URL_A + '\u200b\n') == URL_A
+    assert prefs.is_valid_url('\u200b' + URL_A)
+    assert prefs.looks_like_url(' https://x') and not prefs.looks_like_url('Tamir')
+    assert HeartbeatCheck.from_dict({'url': URL_A + '\u200b'}).url == URL_A
+
+
 def test_settings_json_round_trip():
     s = HeartbeatSettings(
         checks=[HeartbeatCheck('Tamir', URL_A, True, ['S1', 'S2']),

@@ -54,14 +54,46 @@ DEFAULT_MIN_FREE_GB = 5.0
 MIN_FREE_GB_MAX = 10000.0
 
 
-def is_valid_url(url: str) -> bool:
-    """``https://`` only. A typo'd ``http://`` would put the check's
-    only credential on the wire in clear text, and ``file://`` /
-    ``ftp://`` have no business here — so those read as "not
-    configured", the way npxkeeper treats them."""
-    u = (url or '').strip()
-    return (u.lower().startswith('https://') and len(u) > len('https://') + 3
-            and not any(ch.isspace() for ch in u))
+def normalize_url(url) -> str:
+    """Strip surrounding whitespace and invisible characters.
+
+    Copying a URL out of a web page or chat can carry zero-width spaces,
+    a BOM or a trailing newline; none of them can be part of a real ping
+    URL, and each would otherwise make a correct-looking URL "invalid"."""
+    return ''.join(ch for ch in str(url or '')
+                   if ch.isprintable() or ch.isspace()).strip()
+
+
+def url_problem(url) -> str:
+    """Why ``url`` can't be pinged, in words for the user; '' if fine.
+
+    ``https://`` only. A typo'd ``http://`` would put the check's only
+    credential on the wire in clear text, and ``file://`` / ``ftp://``
+    have no business here — so those read as "not configured", the way
+    npxkeeper treats them."""
+    u = normalize_url(url)
+    if not u:
+        return 'the Ping URL is empty'
+    if any(ch.isspace() for ch in u):
+        return 'the Ping URL contains spaces'
+    if not u.lower().startswith('https://'):
+        if u.lower().startswith('http://'):
+            return 'the Ping URL must start with https:// (not http://)'
+        return 'the Ping URL must start with https://'
+    if len(u) <= len('https://') + 3:
+        return 'the Ping URL is incomplete'
+    return ''
+
+
+def is_valid_url(url) -> bool:
+    return not url_problem(url)
+
+
+def looks_like_url(text) -> bool:
+    """True for text that is a URL rather than a name (used to catch a
+    URL pasted into the Name field)."""
+    t = normalize_url(text).lower()
+    return t.startswith('https://') or t.startswith('http://')
 
 
 @dataclass
@@ -89,10 +121,10 @@ class HeartbeatCheck:
         return self.name.strip() or 'unnamed check'
 
     def key(self) -> tuple[str, str]:
-        return (self.name, self.url.strip())
+        return (self.name, normalize_url(self.url))
 
     def to_dict(self) -> dict:
-        return {'name': self.name, 'url': self.url.strip(),
+        return {'name': self.name, 'url': normalize_url(self.url),
                 'enabled': bool(self.enabled),
                 'streams': [str(s) for s in self.streams]}
 
@@ -104,7 +136,7 @@ class HeartbeatCheck:
         if not isinstance(streams, (list, tuple)):
             streams = []
         return cls(name=str(d.get('name', '') or ''),
-                   url=str(d.get('url', '') or '').strip(),
+                   url=normalize_url(d.get('url', '')),
                    enabled=bool(d.get('enabled', True)),
                    streams=[str(s) for s in streams if str(s)])
 

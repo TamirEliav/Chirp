@@ -49,7 +49,8 @@ from typing import Callable, Optional
 from chirp.heartbeat.health import (KIND_FAIL, KIND_OK, KIND_WITHHOLD,
                                     DEFAULT_STALE_SEC, Snapshot,
                                     check_verdict)
-from chirp.heartbeat.prefs import HeartbeatCheck, HeartbeatSettings
+from chirp.heartbeat.prefs import (HeartbeatCheck, HeartbeatSettings,
+                                   normalize_url)
 
 #: Seconds for each request (urllib applies it to connect and to each
 #: socket read).
@@ -366,7 +367,7 @@ class HeartbeatPinger:
         err = ''
         post = self._post or post_text
         try:
-            code = post(check.url.strip().rstrip('/') + suffix, body, timeout)
+            code = post(normalize_url(check.url).rstrip('/') + suffix, body, timeout)
         except Exception as exc:
             # The type only: urllib puts the URL — the credential — in
             # some exception messages.
@@ -407,7 +408,7 @@ class HeartbeatPinger:
                 continue
             try:
                 (self._post or post_text)(
-                    check.url.strip().rstrip('/') + SUFFIX_LOG,
+                    normalize_url(check.url).rstrip('/') + SUFFIX_LOG,
                     'Chirp was closed (clean exit). No further pings until '
                     'it is started again.', FAREWELL_TIMEOUT)
             except Exception:
@@ -422,11 +423,12 @@ def send_test_ping(url: str, timeout: float = PING_TIMEOUT) -> tuple[bool, str]:
     failing for a real reason as healthy. Returns ``(ok, detail)``.
     Never called from the pipeline; the dialog runs it on a worker.
     """
-    from chirp.heartbeat.prefs import is_valid_url
-    if not is_valid_url(url):
-        return False, 'not a valid https:// URL'
+    from chirp.heartbeat.prefs import url_problem
+    problem = url_problem(url)
+    if problem:
+        return False, problem
     try:
-        code = post_text(url.strip().rstrip('/') + SUFFIX_LOG,
+        code = post_text(normalize_url(url).rstrip('/') + SUFFIX_LOG,
                          f'Chirp test ping from the Heartbeat settings '
                          f'dialog ({_user_agent()}). This tests the URL, '
                          f'not the recording.', timeout)

@@ -3202,6 +3202,7 @@ class ChirpWindow(QMainWindow):
     def _open_heartbeat_settings(self):
         """Configure the heartbeat checks (per machine, applied on OK)."""
         import copy
+        from PyQt5.QtCore import QEvent, QObject
         from PyQt5.QtWidgets import (QAbstractItemView, QHeaderView,
                                      QTableWidget, QTableWidgetItem)
         from chirp.heartbeat import prefs as _hb_prefs
@@ -3257,6 +3258,45 @@ class ChirpWindow(QMainWindow):
             return {'ok': 'OK', 'fail': 'reported a problem',
                     'withhold': 'withheld'}.get(s.kind, s.kind)
 
+        def _row_text(r: int, col: int) -> str:
+            w = table.cellWidget(r, col)
+            return w.text() if isinstance(w, QLineEdit) else ''
+
+        def _row_of(widget) -> int:
+            for rr in range(table.rowCount()):
+                for cc in (1, 2, 3):
+                    if table.cellWidget(rr, cc) is widget:
+                        return rr
+            return -1
+
+        class _RowFocus(QObject):
+            """Clicking into a row's text box selects that row, so Test
+            URL / Remove check act on the row being edited."""
+            def eventFilter(self, obj, ev):
+                if ev.type() == QEvent.FocusIn:
+                    rr = _row_of(obj)
+                    if rr >= 0:
+                        table.selectRow(rr)
+                return False
+        row_focus = _RowFocus(dlg)
+
+        def _mark_url(le):
+            problem = _hb_prefs.url_problem(le.text()) if le.text() else ''
+            le.setStyleSheet(f'border: 1px solid {C["red"]};' if problem
+                             else '')
+            le.setToolTip(problem or 'The check\'s ping URL from '
+                                     'healthchecks.io')
+
+        def _url_pasted_in_name(le_name, le_url, txt):
+            # The commonest slip: Add check focuses Name, and the URL
+            # gets pasted there. Move it to where it belongs.
+            if _hb_prefs.looks_like_url(txt) and not le_url.text().strip():
+                le_url.setText(_hb_prefs.normalize_url(txt))
+                le_name.blockSignals(True)
+                le_name.clear()
+                le_name.blockSignals(False)
+                le_url.setFocus()
+
         def _add_row(check):
             r = table.rowCount()
             table.insertRow(r)
@@ -3265,8 +3305,23 @@ class ChirpWindow(QMainWindow):
                         | Qt.ItemIsSelectable)
             on.setCheckState(Qt.Checked if check.enabled else Qt.Unchecked)
             table.setItem(r, 0, on)
-            table.setItem(r, 1, QTableWidgetItem(check.name))
-            table.setItem(r, 2, QTableWidgetItem(check.url))
+            # Plain QLineEdits rather than editable table items: they are
+            # visibly text boxes, carry placeholder hints (so a paste goes
+            # where it belongs), and their text is final the moment OK is
+            # pressed — no pending item-editor commit to lose.
+            le_name = QLineEdit(check.name)
+            le_name.setPlaceholderText('Name, e.g. Tamir')
+            le_url = QLineEdit(check.url)
+            le_url.setPlaceholderText('https://hc-ping.com/…  (paste here)')
+            for le in (le_name, le_url):
+                le.setFrame(False)
+                le.installEventFilter(row_focus)
+            le_name.textChanged.connect(
+                lambda txt, n=le_name, u=le_url: _url_pasted_in_name(n, u, txt))
+            le_url.textChanged.connect(lambda _t, u=le_url: _mark_url(u))
+            table.setCellWidget(r, 1, le_name)
+            table.setCellWidget(r, 2, le_url)
+            _mark_url(le_url)
             row_streams.append(list(check.streams))
             btn = QPushButton(self._hb_streams_label(check.streams))
             btn.setToolTip('Choose which streams this check watches')
@@ -3308,7 +3363,7 @@ class ChirpWindow(QMainWindow):
             _add_row(_hb_prefs.HeartbeatCheck(
                 name='', url='', enabled=True, streams=[]))
             table.selectRow(table.rowCount() - 1)
-            table.editItem(table.item(table.rowCount() - 1, 1))
+            table.cellWidget(table.rowCount() - 1, 1).setFocus()
 
         def _on_del():
             r = table.currentRow()
@@ -3319,9 +3374,11 @@ class ChirpWindow(QMainWindow):
 
         def _on_test():
             r = table.currentRow()
+            if r < 0 and table.rowCount() == 1:
+                r = 0
             if r < 0:
                 return
-            url = (table.item(r, 2).text() if table.item(r, 2) else '').strip()
+            url = _row_text(r, 2)
             cell = table.item(r, 4)
             cell.setText('testing…')
             result: dict = {}
@@ -3396,8 +3453,10 @@ class ChirpWindow(QMainWindow):
         checks = []
         bad_urls = []
         for r in range(table.rowCount()):
-            name = (table.item(r, 1).text() if table.item(r, 1) else '').strip()
-            url = (table.item(r, 2).text() if table.item(r, 2) else '').strip()
+            name = _row_text(r, 1).strip()
+            url = _hb_prefs.normalize_url(_row_text(r, 2))
+            if _hb_prefs.looks_like_url(name) and not url:
+                name, url = '', _hb_prefs.normalize_url(name)
             if not name and not url:
                 continue
             c = _hb_prefs.HeartbeatCheck(
@@ -3405,7 +3464,8 @@ class ChirpWindow(QMainWindow):
                 enabled=table.item(r, 0).checkState() == Qt.Checked,
                 streams=list(row_streams[r]))
             if c.enabled and not _hb_prefs.is_valid_url(url):
-                bad_urls.append(c.label)
+                bad_urls.append(f'{name or f"Row {r + 1}"}: '
+                                f'{_hb_prefs.url_problem(url)}')
             checks.append(c)
         new = _hb_prefs.HeartbeatSettings(
             checks=checks, interval_sec=float(sb_int.value()),
@@ -3421,8 +3481,9 @@ class ChirpWindow(QMainWindow):
         if bad_urls:
             QMessageBox.warning(
                 self, 'Heartbeat',
-                'These checks have no valid https:// ping URL and will not '
-                'be pinged:\n\n' + '\n'.join(bad_urls))
+                'These checks will not be pinged until their URL is fixed '
+                '(they were saved, so you can correct them):\n\n'
+                + '\n'.join(bad_urls))
         self._hb_btn_state = None
         self._refresh_heartbeat_button()
 

@@ -75,9 +75,9 @@ def test_dialog_ok_applies_and_saves(qapp, monkeypatch):
     def tweak(dlg):
         table = dlg.findChild(QTableWidget)
         assert table.rowCount() == 1
-        assert table.item(0, 1).text() == 'Tamir'
+        assert table.cellWidget(0, 1).text() == 'Tamir'
         assert table.cellWidget(0, 3).text() == 'S1'
-        table.item(0, 1).setText('Tamir E')
+        table.cellWidget(0, 1).setText('Tamir E')
 
     _run_dialog(win, True, tweak)
     assert len(saved) == 1
@@ -94,7 +94,7 @@ def test_dialog_cancel_changes_nothing(qapp, monkeypatch):
     before = win._hb_pinger.settings
 
     def tweak(dlg):
-        dlg.findChild(QTableWidget).item(0, 1).setText('changed')
+        dlg.findChild(QTableWidget).cellWidget(0, 1).setText('changed')
     _run_dialog(win, False, tweak)
     assert saved == [] and win._hb_pinger.settings is before
     assert before.checks[0].name == 'Tamir'
@@ -150,3 +150,73 @@ def test_button_off_without_checks(qapp):
     win = _win(qapp)
     win._refresh_heartbeat_button()
     assert win._btn_heartbeat.text() == '♥ Heartbeat: off'
+
+
+# ── the "URL is not valid" field report ─────────────────────────────────────
+
+def _press(dlg, text):
+    for b in dlg.findChildren(QPushButton):
+        if b.text() == text:
+            b.click()
+            return
+    raise AssertionError(f'no button {text!r}')
+
+
+def test_url_pasted_into_name_after_add_check_lands_in_url(qapp, monkeypatch):
+    """Field report: Add check focuses the Name box, the user pastes the
+    ping URL, OK says the URL is invalid (the warning named the check by
+    its Name — which was the URL). The paste must land in the URL box."""
+    warned = []
+    monkeypatch.setattr('PyQt5.QtWidgets.QMessageBox.warning',
+                        lambda *a, **k: warned.append(a))
+    win = _win(qapp)
+    url = 'https://hc-ping.com/5f0c2a7e-3b1d-4e8a-9c6f-2d4b8e1a7c30'
+
+    def tweak(dlg):
+        _press(dlg, 'Add check')
+        table = dlg.findChild(QTableWidget)
+        table.cellWidget(0, 1).setText(url)          # pasted into Name
+        assert table.cellWidget(0, 2).text() == url  # moved at once
+        assert table.cellWidget(0, 1).text() == ''
+
+    _run_dialog(win, True, tweak)
+    assert warned == []
+    c = win._hb_pinger.settings.checks[0]
+    assert (c.name, c.url, c.active) == ('', url, True)
+
+
+def test_url_with_invisible_characters_is_cleaned(qapp, monkeypatch):
+    warned = []
+    monkeypatch.setattr('PyQt5.QtWidgets.QMessageBox.warning',
+                        lambda *a, **k: warned.append(a))
+    win = _win(qapp)
+    url = 'https://hc-ping.com/5f0c2a7e-3b1d-4e8a-9c6f-2d4b8e1a7c30'
+
+    def tweak(dlg):
+        _press(dlg, 'Add check')
+        table = dlg.findChild(QTableWidget)
+        table.cellWidget(0, 1).setText('Tamir')
+        table.cellWidget(0, 2).setText('\ufeff ' + url + '\u200b\r\n')
+
+    _run_dialog(win, True, tweak)
+    assert warned == []
+    assert win._hb_pinger.settings.checks[0].url == url
+
+
+def test_invalid_url_warning_says_why(qapp, monkeypatch):
+    warned = []
+    monkeypatch.setattr('PyQt5.QtWidgets.QMessageBox.warning',
+                        lambda *a, **k: warned.append(a))
+    win = _win(qapp)
+
+    def tweak(dlg):
+        _press(dlg, 'Add check')
+        table = dlg.findChild(QTableWidget)
+        table.cellWidget(0, 1).setText('Tamir')
+        table.cellWidget(0, 2).setText('http://hc-ping.com/abc')
+        assert 'border' in table.cellWidget(0, 2).styleSheet()   # red
+
+    _run_dialog(win, True, tweak)
+    assert len(warned) == 1
+    assert 'Tamir: the Ping URL must start with https:// (not http://)' in warned[0][2]
+    assert win._hb_pinger.settings.checks[0].active is False
