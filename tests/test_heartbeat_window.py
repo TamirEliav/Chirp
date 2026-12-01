@@ -170,7 +170,7 @@ def test_url_pasted_into_name_after_add_check_lands_in_url(qapp, monkeypatch):
     monkeypatch.setattr('PyQt5.QtWidgets.QMessageBox.warning',
                         lambda *a, **k: warned.append(a))
     win = _win(qapp)
-    url = 'https://hc-ping.com/5f0c2a7e-3b1d-4e8a-9c6f-2d4b8e1a7c30'
+    url = 'https://hc-ping.com/00000000-0000-4000-8000-000000000000'
 
     def tweak(dlg):
         _press(dlg, 'Add check')
@@ -190,7 +190,7 @@ def test_url_with_invisible_characters_is_cleaned(qapp, monkeypatch):
     monkeypatch.setattr('PyQt5.QtWidgets.QMessageBox.warning',
                         lambda *a, **k: warned.append(a))
     win = _win(qapp)
-    url = 'https://hc-ping.com/5f0c2a7e-3b1d-4e8a-9c6f-2d4b8e1a7c30'
+    url = 'https://hc-ping.com/00000000-0000-4000-8000-000000000000'
 
     def tweak(dlg):
         _press(dlg, 'Add check')
