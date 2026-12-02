@@ -3219,8 +3219,7 @@ class ChirpWindow(QMainWindow):
             self._entities,
             zero_limit_pct=float(self._audio_cfg.get('zero_recover_percent',
                                                      5.0)),
-            write_errors=_w.error_stats(),
-            files_lookup=_w.published_stats)
+            write_errors=_w.error_stats())
         self._refresh_heartbeat_button()
 
     def _refresh_heartbeat_button(self) -> None:

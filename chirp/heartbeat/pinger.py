@@ -48,7 +48,8 @@ from typing import Callable, Optional
 
 from chirp.heartbeat.health import (KIND_FAIL, KIND_OK, KIND_WITHHOLD,
                                     DEFAULT_STALE_SEC, Snapshot,
-                                    check_verdict)
+                                    FolderStats, MachineFacts,
+                                    check_verdict, files_key)
 from chirp.heartbeat.prefs import (HeartbeatCheck, HeartbeatSettings,
                                    normalize_url)
 
@@ -135,6 +136,152 @@ def disk_free_gb(path: str) -> Optional[float]:
         return None
 
 
+def list_wavs(folder: str) -> Optional[list[tuple[str, float, int]]]:
+    """``[(name, mtime, size), …]`` of the ``.wav`` files directly in
+    ``folder``; ``[]`` when it doesn't exist yet (today's day-folder is
+    created by the first recording); None when it can't be read.
+
+    ``os.scandir`` on Windows returns mtime and size with the directory
+    listing, so this is one directory read, no per-file stat — tens of
+    thousands of files cost tens of ms, once per ping round, on this
+    thread.
+    """
+    try:
+        if not folder or not os.path.isdir(folder):
+            return []
+        out = []
+        with os.scandir(folder) as it:
+            for de in it:
+                if de.name[-4:].lower() != '.wav':
+                    continue
+                try:
+                    if de.is_file():
+                        st = de.stat()
+                        out.append((de.name, st.st_mtime, st.st_size))
+                except OSError:
+                    continue
+        return out
+    except Exception:
+        return None
+
+
+def count_stream_files(listing: Optional[list], prefix: str, suffix: str,
+                       folder: str = '',
+                       clipped: frozenset = frozenset()
+                       ) -> Optional[FolderStats]:
+    """One stream's :class:`FolderStats` from a :func:`list_wavs`
+    listing, matched on its prefix/suffix (see
+    ``writer.recording_name_pattern``). ``clipped`` holds normcased
+    absolute paths of clipped files (``writer.clipped_paths``)."""
+    if listing is None:
+        return None
+    from chirp.recording.writer import recording_name_pattern
+    pat = recording_name_pattern(prefix, suffix)
+    base = os.path.normcase(os.path.abspath(folder)) if folder else ''
+    n = nbytes = n_clip = 0
+    newest = oldest = None
+    for name, mtime, size in listing:
+        if not pat.fullmatch(name):
+            continue
+        n += 1
+        nbytes += int(size)
+        if newest is None or mtime > newest:
+            newest = mtime
+        if oldest is None or mtime < oldest:
+            oldest = mtime
+        if clipped and base and os.path.join(
+                base, os.path.normcase(name)) in clipped:
+            n_clip += 1
+    return FolderStats(count=n, total_bytes=nbytes, newest_mtime=newest,
+                       oldest_mtime=oldest, clipped=n_clip)
+
+
+def _clipped_paths() -> frozenset:
+    try:
+        from chirp.recording.writer import clipped_paths
+        return clipped_paths()
+    except Exception:
+        return frozenset()
+
+
+#: Disk-fill rate: history kept, and the minimum span before a
+#: "days to full" figure is given (shorter is noise — a single long
+#: event, or the pagefile growing).
+DISK_HISTORY_SEC = 24 * 3600.0
+DISK_RATE_MIN_SPAN_SEC = 1800.0
+#: Free space growing by more than this between rounds is a cleanup
+#: (files moved off): the history restarts instead of averaging a
+#: negative rate into the next day.
+DISK_JUMP_RESET_GB = 1.0
+
+
+class DiskTrend:
+    """Days until a drive fills, from how fast its free space has been
+    falling over (up to) the last 24 h. Measured on the drive, not from
+    Chirp's own files, so the answer includes everything else writing
+    there — which is what "when will it be full" has to mean."""
+
+    def __init__(self):
+        self._hist: dict[str, list[tuple[float, float]]] = {}
+
+    def add(self, key: str, wall: float, free_gb: Optional[float]
+            ) -> Optional[float]:
+        if free_gb is None:
+            return None
+        h = self._hist.setdefault(key, [])
+        if h and free_gb - h[-1][1] > DISK_JUMP_RESET_GB:
+            h.clear()
+        h.append((wall, free_gb))
+        while len(h) > 2 and wall - h[0][0] > DISK_HISTORY_SEC:
+            h.pop(0)
+        t0, f0 = h[0]
+        span = wall - t0
+        if span < DISK_RATE_MIN_SPAN_SEC:
+            return None
+        rate = (f0 - free_gb) / span          # GB per second
+        if rate <= 0:
+            return None
+        return free_gb / rate / 86400.0
+
+    def forget_except(self, keys) -> None:
+        for k in list(self._hist):
+            if k not in keys:
+                del self._hist[k]
+
+
+def machine_facts() -> Optional[MachineFacts]:
+    """Boot time and a pending Windows reboot (Windows only). Registry
+    keys checked are the ones Windows Update and servicing set; the
+    noisy ``PendingFileRenameOperations`` is deliberately not used."""
+    if os.name != 'nt':
+        return None
+    boot = pending = None
+    try:
+        import ctypes
+        f = ctypes.windll.kernel32.GetTickCount64
+        f.restype = ctypes.c_uint64
+        boot = time.time() - f() / 1000.0
+    except Exception:
+        pass
+    try:
+        import winreg
+        for sub, why in (
+                (r'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate'
+                 r'\Auto Update\RebootRequired', 'Windows Update'),
+                (r'SOFTWARE\Microsoft\Windows\CurrentVersion'
+                 r'\Component Based Servicing\RebootPending',
+                 'servicing')):
+            try:
+                winreg.CloseKey(winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub))
+                pending = why
+                break
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return MachineFacts(boot_wall=boot, reboot_pending=pending)
+
+
 def _default_log(category: str, stream: str, message: str) -> None:
     try:
         from chirp import error_log
@@ -168,6 +315,9 @@ class HeartbeatPinger:
                  snapshot_fn: Callable[[], Optional[Snapshot]], *,
                  post: Callable[[str, str, float], int] | None = None,
                  disk_fn: Callable[[str], Optional[float]] = disk_free_gb,
+                 list_fn: Callable[[str], Optional[list]] = list_wavs,
+                 clipped_fn: Callable[[], frozenset] = _clipped_paths,
+                 machine_fn: Callable[[], Optional[MachineFacts]] = machine_facts,
                  log: Callable[[str, str, str], None] = _default_log,
                  clock: Callable[[], float] = time.monotonic,
                  wall: Callable[[], float] = time.time,
@@ -179,6 +329,10 @@ class HeartbeatPinger:
         # module attribute.
         self._post = post
         self._disk_fn = disk_fn
+        self._list_fn = list_fn
+        self._clipped_fn = clipped_fn
+        self._machine_fn = machine_fn
+        self._disk_trend = DiskTrend()
         self._log = log
         self._clock = clock
         self._wall = wall
@@ -302,23 +456,57 @@ class HeartbeatPinger:
             snap = None
         now, wall = self._clock(), self._wall()
 
-        # One disk measurement per distinct output folder per round.
+        # One disk measurement and one directory listing per distinct
+        # folder per round, however many checks report the stream.
         disk: dict[str, Optional[float]] = {}
+        days: dict[str, Optional[float]] = {}
+        files: dict[tuple, Optional[FolderStats]] = {}
+        machine = None
         if snap is not None and snap.at >= now - self.stale_sec:
+            listings: dict[str, Optional[list]] = {}
+            try:
+                clipped = self._clipped_fn()
+            except Exception:
+                clipped = frozenset()
             for s in snap.streams:
-                if s.enabled and s.output_dir not in disk:
+                if not s.enabled:
+                    continue
+                if s.output_dir not in disk:
                     disk[s.output_dir] = self._disk_fn(s.output_dir)
+                    days[s.output_dir] = self._disk_trend.add(
+                        s.output_dir, wall, disk[s.output_dir])
+                key = files_key(s)
+                if key in files:
+                    continue
+                if s.rec_dir not in listings:
+                    try:
+                        listings[s.rec_dir] = self._list_fn(s.rec_dir)
+                    except Exception:
+                        listings[s.rec_dir] = None
+                try:
+                    files[key] = count_stream_files(
+                        listings[s.rec_dir], s.file_prefix, s.file_suffix,
+                        s.rec_dir, clipped)
+                except Exception:
+                    files[key] = None
+            self._disk_trend.forget_except(disk)
+            try:
+                machine = self._machine_fn()
+            except Exception:
+                machine = None
 
         for check in active:
             if self._stopping.is_set():
                 return
-            self._tick_check(check, snap, now, wall, settings, disk)
+            self._tick_check(check, snap, now, wall, settings, disk, files,
+                             days, machine)
 
     def _state(self, check: HeartbeatCheck) -> CheckStatus:
         with self._lock:
             return self._states.setdefault(check.key(), CheckStatus())
 
-    def _tick_check(self, check, snap, now, wall, settings, disk) -> None:
+    def _tick_check(self, check, snap, now, wall, settings, disk,
+                    files=None, days=None, machine=None) -> None:
         st = self._state(check)
         new_err = 0
         if snap is not None:
@@ -333,7 +521,8 @@ class HeartbeatPinger:
                           fail_after_sec=settings.fail_after_sec,
                           stale_sec=self.stale_sec, disk_free_gb=disk,
                           min_free_gb=settings.min_free_gb,
-                          new_write_errors=new_err)
+                          new_write_errors=new_err, folder_files=files,
+                          disk_days_left=days, machine=machine)
         prev_kind = st.kind
 
         if v.kind == KIND_WITHHOLD:

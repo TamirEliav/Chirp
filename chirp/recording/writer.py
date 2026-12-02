@@ -30,6 +30,7 @@ import datetime
 import itertools
 import os
 import queue
+import re
 import threading
 import time
 
@@ -81,6 +82,9 @@ _TOKEN_MAX_LEN = 64
 # most the pending record, not the one already shown.
 _sat_lock = threading.Lock()
 _last_saturated: dict[str, tuple[str, float]] = {}
+#: Insertion-ordered set of clipped published paths (heartbeat count).
+_clipped_paths: dict[str, None] = {}
+_CLIPPED_MAX = 50_000
 
 
 def note_saturated_file(stream: str, path: str, peak: float) -> None:
@@ -92,8 +96,23 @@ def note_saturated_file(stream: str, path: str, peak: float) -> None:
     try:
         with _sat_lock:
             _last_saturated[str(stream or 'global')] = (str(path), float(peak))
+            key = os.path.normcase(os.path.abspath(str(path)))
+            _clipped_paths.pop(key, None)
+            _clipped_paths[key] = None
+            while len(_clipped_paths) > _CLIPPED_MAX:
+                del _clipped_paths[next(iter(_clipped_paths))]
     except Exception:
         pass
+
+
+def clipped_paths() -> frozenset:
+    """Every clipped WAV published since Chirp started (normcased
+    absolute paths; the newest ``_CLIPPED_MAX``). Not keyed by stream:
+    the heartbeat intersects it with each stream's own files, which are
+    already told apart by folder + prefix/suffix, so a rename can't
+    lose the history."""
+    with _sat_lock:
+        return frozenset(_clipped_paths)
 
 
 def consume_saturated_file(stream: str) -> tuple[str, float] | None:
@@ -111,35 +130,6 @@ def clear_saturated_file(stream: str) -> None:
     """Drop any pending record for ``stream`` (sticky-flag reset)."""
     with _sat_lock:
         _last_saturated.pop(str(stream or 'global'), None)
-
-
-# ── Published-file counter (heartbeat) ──────────────────────────────────────
-#
-# The heartbeat ping reports, per stream, how many WAVs have been published
-# this session and when the last one landed — "armed, but nothing written
-# in 9 h" is worth seeing from a phone. Keyed by ``filename_stream`` for
-# the same reason as the saturation registry above. Unlike that registry
-# this one is read, never popped: several checks may report one stream.
-_pub_lock = threading.Lock()
-_published: dict[str, tuple[int, float]] = {}
-
-
-def note_published(stream: str) -> None:
-    """Count one published WAV for ``stream``. Never raises."""
-    try:
-        key = str(stream or 'global')
-        with _pub_lock:
-            n, _ = _published.get(key, (0, 0.0))
-            _published[key] = (n + 1, time.time())
-    except Exception:
-        pass
-
-
-def published_stats(stream: str) -> tuple[int, float | None]:
-    """``(files_published, last_publish_epoch_or_None)`` for ``stream``."""
-    with _pub_lock:
-        n, t = _published.get(str(stream or 'global'), (0, None))
-    return n, t
 
 
 def _sanitize_token(s: str) -> str:
@@ -197,6 +187,27 @@ def _compose_filename(prefix: str, suffix: str, onset) -> str:
     parts = [p for p in [_sanitize_token(prefix), str(epoch_ms), local_ts,
                          _sanitize_token(suffix)] if p]
     return '_'.join(parts) + '.wav'
+
+
+def recording_name_pattern(prefix: str, suffix: str) -> 're.Pattern':
+    """Regex matching exactly the published WAV names one stream's
+    ``prefix`` / ``suffix`` produce via :func:`_compose_filename`
+    (including a ``_dedup_target`` ``_rNN`` token, excluding ``.tmp``).
+
+    Used by the heartbeat to count a stream's recordings in its output
+    folder. Matching on the tokens rather than counting every ``.wav``
+    keeps streams that share a folder apart when their prefixes or
+    suffixes differ: the timestamp block in the middle is fixed-shape,
+    so ``A_<ts>.wav`` never matches a stream with prefix ``A_B`` or
+    suffix ``x``. Streams that share folder, prefix AND suffix produce
+    indistinguishable names and are counted together.
+    """
+    p, s = _sanitize_token(prefix), _sanitize_token(suffix)
+    return re.compile(
+        (re.escape(p) + '_' if p else '')
+        + r'\d+_\d{8}_\d{6}_\d{3}'
+        + ('_' + re.escape(s) if s else '')
+        + r'(?:_r\d{2})?\.wav', re.IGNORECASE)
 
 
 def _resolve_safe_path(output_dir: str, fname: str) -> str:
@@ -344,7 +355,6 @@ def write_wav_sync(buf_snapshot: list, output_dir: str,
         pass
     path = _dedup_target(path)
     os.replace(tmp_path, path)
-    note_published(filename_stream)
     # Only when the caller supplied the onset — the fallback above is
     # now-derived, so its divergence is zero by construction.
     if onset_time is not None:
@@ -578,7 +588,6 @@ class StreamingWavWriter:
             pass
         self.path = _dedup_target(self.path)
         os.replace(self._tmp, self.path)
-        note_published(self.filename_stream)
         dur =self.frames_written / self.sample_rate if self.sample_rate else 0.0
         _check_timestamp_divergence(self._onset, dur, self.path,
                                     self.filename_stream)

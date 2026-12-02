@@ -1563,9 +1563,8 @@ python chirp.py</code></pre>
     <thead><tr><th>Situation</th><th>What the check sees</th></tr></thead>
     <tbody>
       <tr><td>Chirp running and every watched stream acquiring and recording</td>
-          <td>A ping every minute (&rarr; <em>up</em>). The ping body lists each stream's state,
-              files written this session and when the last one landed, free disk space, and
-              inserted-silence %.</td></tr>
+          <td>A ping every minute (&rarr; <em>up</em>). The ping body carries the statistics
+              described <a href="#heartbeat-body">below</a>.</td></tr>
       <tr><td>A watched stream stays unhealthy for longer than <em>Report a stream problem
               after</em> (default 3&nbsp;min): acquisition stopped, recording not armed, device
               stopped delivering audio, ingest thread died, or inserted silence above the
@@ -1583,6 +1582,57 @@ python chirp.py</code></pre>
           <td>Silence as well. Chirp deliberately stops pinging when it can't prove it's alive.</td></tr>
       <tr><td>Chirp closed normally</td>
           <td>One log event ("closed cleanly"), then silence, so the check still goes down.</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="heartbeat-body">What the ping body says</h3>
+  <p>Every ping carries a short status report, visible in the check's event log on
+  healthchecks.io (and in its notification e-mails). Example:</p>
+  <pre style="white-space: pre-wrap">Chirp 3.11.0 — up 5.0 h — OK — 2 streams (all)
+PC: up 3.2 d (since 29 Nov 13:53); Windows reboot pending (Windows Update)
+- Bird1: ACQ+REC, level -63 dBFS (peak -15), 37 files in day_45 (0.8 GB, 2.3 h audio; last 4 min ago), 2 clipped, last 60 min: 12 saved, 3 dropped (min total crossing), 812 GB free (~41 d to full)
+- Bird2: ACQ+REC, level -118 dBFS (peak -104), 0 files in day_45, last 60 min: 0 saved, 812 GB free (~41 d to full)</pre>
+  <table>
+    <thead><tr><th>Item</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><code>PC: up …</code></td>
+          <td>Time since Windows last started. <em>Windows reboot pending</em> means Windows
+              Update (or servicing) is waiting to restart the PC &mdash; the warning that the rig
+              may soon reboot on its own. See <a href="#auto-start">auto-start on
+              launch</a> for coming back from one unattended.</td></tr>
+      <tr><td><code>level … dBFS (peak …)</code></td>
+          <td>The raw input (before the band filter) over the last minute: the <em>floor</em>
+              is the quiet level between sounds, the <em>peak</em> the loudest sample. A live
+              microphone has a steady floor well above the interface's own noise; a floor that
+              drops by tens of dB, or <em>digital silence</em>, means no signal is reaching
+              Chirp (unplugged cable, phantom power off, gain at zero) even though the stream
+              still reads ACQ+REC. Note your rig's normal floor so you can spot a change.</td></tr>
+      <tr><td><code>N files in &lt;folder&gt; (size, audio; last … ago)</code></td>
+          <td>The stream's recordings in the folder it is writing to now. With a reference date
+              set, that is today's day folder, so these are <em>today's files</em>; without one it
+              is every file in the output folder. Read from disk, so it includes files from
+              before Chirp was last started. Files are matched on the stream's filename
+              prefix/suffix, so streams sharing a folder are counted separately unless they also
+              share both (the line then says <em>incl. …</em>). The audio length is worked out
+              from the file sizes at the stream's current sample rate and channel count.</td></tr>
+      <tr><td><code>N clipped</code></td>
+          <td>How many of those files contain clipped samples. Chirp learns this as it writes
+              each file, so files from before its last start are not known; the line then says
+              <em>since Chirp started</em>. <em>input clipped</em> means the input clipped
+              but no file in the current folder did.</td></tr>
+      <tr><td><code>last 60 min: N saved, M dropped</code></td>
+          <td>Recordings saved in the last hour (or since Chirp started, if sooner), and events
+              thrown away by the <em>minimum total crossing</em> filter. Many dropped and few
+              saved suggests the threshold or the filter is set too tight; a sudden burst of
+              saves suggests noise is triggering.</td></tr>
+      <tr><td><code>… GB free (~N d to full)</code></td>
+          <td>Free space on the output drive and how long it lasts at the rate it has been
+              filling over the last 24&nbsp;h (shown once there is at least 30&nbsp;min of
+              history; nothing is shown while the drive is not filling). It counts everything
+              written to the drive, not just Chirp's files.</td></tr>
+      <tr><td><code>silence …%</code></td>
+          <td>Share of the last second's audio that was inserted digital silence (see
+              <a href="#zero-recovery">inserted silence</a>).</td></tr>
     </tbody>
   </table>
   <p>

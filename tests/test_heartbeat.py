@@ -133,13 +133,17 @@ def test_publisher_debounce_keyed_by_identity():
     assert pub.snapshot().at == 1200
 
 
-def test_publisher_ignores_off_streams_and_reads_files():
+def test_publisher_ignores_off_streams_and_records_file_folder():
     pub = H.HealthPublisher(clock=Clock())
-    s = pub.publish([ent('S1', enabled=False, acq=False)],
-                    files_lookup=lambda n: (4, 123.0))
-    f = s.streams[0]
+    e = ent('S1', enabled=False, acq=False, out='base')
+    e.filename_prefix, e.filename_suffix = 'bird', 'ctl'
+    e._effective_output_dir = lambda: 'base/day_12'
+    f = pub.publish([e]).streams[0]
     assert f.problems == () and f.bad_since is None
-    assert (f.files, f.last_file_wall) == (4, 123.0)
+    assert (f.output_dir, f.rec_dir) == ('base', 'base/day_12')
+    assert (f.file_prefix, f.file_suffix) == ('bird', 'ctl')
+    # No _effective_output_dir (or it raises) → the base output dir.
+    assert pub.publish([ent('S2', out='o')]).streams[0].rec_dir == 'o'
 
 
 # ── health: verdict ──────────────────────────────────────────────────────────
@@ -170,7 +174,7 @@ def test_verdict_ok_body():
                  HeartbeatCheck('a', URL_A), disk_free_gb={'rec_out': 250.0})
     assert v.kind == H.KIND_OK
     assert 'Chirp 9.9 — up 60 min — OK — 1 stream (all)' in v.body
-    assert '- S1: ACQ+REC, 0 files, 250 GB free' in v.body
+    assert '- S1: ACQ+REC, 250 GB free' in v.body   # files not counted
     assert 'Switched off: S2' in v.body
     assert 'https://' not in v.body
 
@@ -234,6 +238,10 @@ class FakePost:
 
 def _pinger(checks, entities, *, post=None, clk=None, write_total=0, **kw):
     clk = clk or Clock()
+    # Keep the real PC and the process-wide clipped registry out of the
+    # bodies unless a test asks for them.
+    kw.setdefault('machine_fn', lambda: None)
+    kw.setdefault('clipped_fn', frozenset)
     pub = H.HealthPublisher('9.9', clock=clk)
     pub.publish(entities, write_errors=(False, write_total, None))
     logs = []
@@ -405,23 +413,349 @@ def test_disk_free_walks_up_to_existing_parent(tmp_path):
     assert P.disk_free_gb(str(tmp_path / 'not' / 'yet' / 'made')) > 0
 
 
-# ── writer: published-file counter ───────────────────────────────────────────
+# ── per-stream file count (from disk, current folder) ───────────────────────
 
-def test_writer_published_counter():
+def _wav(folder, prefix='', suffix='', ms=1700000000000, rnn='', mtime=None,
+         nbytes=44 + 48000 * 2):
+    """A WAV-named file of ``nbytes`` (default: 1 s of 48 kHz mono)."""
+    import os
     from chirp.recording import writer
-    name = 'hb-test-stream-xyz'
-    assert writer.published_stats(name) == (0, None)
-    writer.note_published(name)
-    writer.note_published(name)
-    n, t = writer.published_stats(name)
-    assert n == 2 and t > 0
+    import datetime
+    name = writer._compose_filename(
+        prefix, suffix, datetime.datetime.fromtimestamp(ms / 1000))
+    if rnn:
+        name = name[:-4] + rnn + '.wav'
+    folder.mkdir(parents=True, exist_ok=True)
+    f = folder / name
+    f.write_bytes(b'\0' * nbytes)
+    if mtime is not None:
+        os.utime(f, (mtime, mtime))
+    return name
 
 
-def test_write_wav_sync_counts_publish(tmp_path):
+def test_name_pattern_matches_only_its_streams_files(tmp_path):
+    from chirp.recording import writer
+    a = _wav(tmp_path)
+    b = _wav(tmp_path, 'bird')
+    c = _wav(tmp_path, 'bird', 'ctl', ms=1700000000001)
+    d = _wav(tmp_path, 'bird', '', ms=1700000000002, rnn='_r02')
+    plain = writer.recording_name_pattern('', '')
+    bird = writer.recording_name_pattern('bird', '')
+    bird_ctl = writer.recording_name_pattern('bird', 'ctl')
+    assert [bool(plain.fullmatch(n)) for n in (a, b, c, d)] == [
+        True, False, False, False]
+    assert [bool(bird.fullmatch(n)) for n in (a, b, c, d)] == [
+        False, True, False, True]
+    assert [bool(bird_ctl.fullmatch(n)) for n in (a, b, c, d)] == [
+        False, False, True, False]
+    assert not bird.fullmatch(b + '.1.tmp')
+    # The pattern sanitizes like the writer does.
+    assert writer.recording_name_pattern('a b', '').fullmatch(
+        _wav(tmp_path, 'a b', ms=1700000000003))
+
+
+def test_list_wavs_missing_and_unreadable(tmp_path):
+    assert P.list_wavs(str(tmp_path / 'not_yet')) == []
+    assert P.list_wavs('') == []
+    (tmp_path / 'x.txt').write_text('no')
+    (tmp_path / 'sub.wav').mkdir()            # a folder is not a file
+    n = _wav(tmp_path, mtime=500.0, nbytes=100)
+    assert P.list_wavs(str(tmp_path)) == [(n, 500.0, 100)]
+    assert P.count_stream_files(None, '', '') is None
+
+
+def _ents_with(tmp_path, specs):
+    out = []
+    for name, prefix, folder in specs:
+        e = ent(name, out=str(tmp_path))
+        e.filename_prefix, e.filename_suffix = prefix, ''
+        e._effective_output_dir = (lambda f=folder: str(f))
+        e.sample_rate, e.channel_mode = 48000, 'Mono'
+        out.append(e)
+    return out
+
+
+def test_pinger_counts_current_folder_files(tmp_path):
+    day = tmp_path / 'day_12'
+    for i in range(3):
+        _wav(day, 'A', ms=1700000000000 + i, mtime=3000.0 + i)
+    _wav(day, 'B', mtime=3500.0, nbytes=44 + 48000 * 2 * 120)
+    _wav(tmp_path / 'day_11', 'A', mtime=100.0)       # yesterday: not counted
+    a, b = _ents_with(tmp_path, [('S1', 'A', day), ('S2', 'B', day)])
+    post = FakePost()
+    listed = []
+
+    def lister(d):
+        listed.append(d)
+        return P.list_wavs(d)
+
+    p, *_ = _pinger([HeartbeatCheck('me', URL_A),
+                     HeartbeatCheck('them', URL_B)], [a, b], post=post,
+                    list_fn=lister)
+    p.tick()
+    body = post.calls[0][1]
+    assert ('- S1: ACQ+REC, 3 files in day_12 (0.3 MB, 3 s audio; '
+            'last 10 min ago)') in body
+    assert ('- S2: ACQ+REC, 1 file in day_12 (12 MB, 2 min audio; '
+            'last 2 min ago)') in body
+    assert listed == [str(day)]      # one listing per folder per round
+
+
+def test_audio_length_uses_rate_and_channels(tmp_path):
+    _wav(tmp_path, nbytes=44 + 44100 * 4 * 3600, mtime=3000.0)  # 1 h stereo
+    (e,) = _ents_with(tmp_path, [('S1', '', tmp_path)])
+    e.sample_rate, e.channel_mode = 44100, 'Stereo'
+    post = FakePost()
+    p, *_ = _pinger([HeartbeatCheck('me', URL_A)], [e], post=post)
+    p.tick()
+    assert '(0.6 GB, 60 min audio; last 10 min ago)' in post.calls[-1][1]
+
+
+def test_pinger_file_count_shared_name_missing_and_unreadable(tmp_path):
+    a, b = ent('S1', out=str(tmp_path)), ent('S2', out=str(tmp_path))
+    _wav(tmp_path, mtime=3000.0)
+    post = FakePost()
+    p, *_ = _pinger([HeartbeatCheck('me', URL_A)], [a, b], post=post)
+    p.tick()
+    body = post.calls[-1][1]
+    folder = tmp_path.name
+    assert (f'- S1: ACQ+REC, 1 file in {folder} (0.1 MB; last 10 min ago) '
+            f'incl. S2 (same folder + name)') in body
+    # Today's folder not created yet → 0 files, no "last".
+    c = ent('S3', out=str(tmp_path / 'new'))
+    p, *_ = _pinger([HeartbeatCheck('me', URL_A)], [c], post=post)
+    p.tick()
+    assert '- S3: ACQ+REC, 0 files in new, 100 GB free' in post.calls[-1][1]
+    # Unreadable folder is said, not reported as 0.
+    p, *_ = _pinger([HeartbeatCheck('me', URL_A)], [c], post=post,
+                    list_fn=lambda d: None)
+    p.tick()
+    assert 'files in new: unreadable' in post.calls[-1][1]
+    p, *_ = _pinger([HeartbeatCheck('me', URL_A)], [c], post=post,
+                    list_fn=lambda d: 1 / 0)
+    p.tick()
+    assert 'files in new: unreadable' in post.calls[-1][1]
+
+
+# ── clipped files ────────────────────────────────────────────────────────────
+
+def test_writer_records_clipped_paths(tmp_path):
+    from chirp.recording import writer
+    path = str(tmp_path / 'x.wav')
+    writer.note_saturated_file('hb-clip', path, 1.0)
+    import os
+    assert os.path.normcase(os.path.abspath(path)) in writer.clipped_paths()
+    # The badge registry is popped; the heartbeat set is not.
+    writer.consume_saturated_file('hb-clip')
+    assert os.path.normcase(os.path.abspath(path)) in writer.clipped_paths()
+
+
+def test_clipped_count_in_current_folder(tmp_path):
+    import os
+    day = tmp_path / 'day_3'
+    names = [_wav(day, 'A', ms=1700000000000 + i, mtime=3000.0) for i in range(3)]
+    clipped = frozenset(os.path.normcase(os.path.abspath(str(day / n)))
+                        for n in names[:2])
+    # One clipped file of ANOTHER stream in the same folder doesn't count.
+    other = _wav(day, 'B', mtime=3000.0)
+    clipped |= {os.path.normcase(os.path.abspath(str(day / other)))}
+    (e,) = _ents_with(tmp_path, [('S1', 'A', day)])
+    post = FakePost()
+    # Files older than this Chirp's launch → "since Chirp started".
+    p, pub, _, _ = _pinger([HeartbeatCheck('me', URL_A)], [e], post=post,
+                           clipped_fn=lambda: clipped)
+    pub.started_wall = 3500.0
+    pub.publish([e])
+    p.tick()
+    assert ', 2 clipped since Chirp started,' in post.calls[-1][1]
+    pub.started_wall = 0.0
+    pub.publish([e])
+    p.tick()
+    body = post.calls[-1][1]
+    assert ', 2 clipped,' in body and 'input clipped' not in body
+    # No clipped file but the live flag latched → the old wording.
+    e.saturated_ever = True
+    p, *_ = _pinger([HeartbeatCheck('me', URL_A)], [e], post=post)
+    p.tick()
+    assert 'input clipped' in post.calls[-1][1]
+
+
+# ── input level + events (entity side, real ingest) ──────────────────────────
+
+@pytest.fixture
+def no_flush(monkeypatch):
+    from chirp.recording.trigger import ThresholdRecorder
+    flushes = []
+    monkeypatch.setattr(ThresholdRecorder, '_start_flush', staticmethod(
+        lambda *a, **k: flushes.append(1)))
+    return flushes
+
+
+def _real_entity():
+    from chirp.recording.entity import RecordingEntity
+    e = RecordingEntity(name='hb-level', device_id=None, sample_rate=44100)
+    e.threshold = 0.5
+    e.min_cross_sec = e.hold_sec = e.pre_trig_sec = e.post_trig_sec = 0.0
+    e.max_rec_sec = 10.0
+    e.rec_enabled = True
+    return e
+
+
+def test_level_stats_floor_and_peak(no_flush):
     import numpy as np
-    from chirp.recording import writer
-    name = 'hb-wav-stream'
-    before = writer.published_stats(name)[0]
-    writer.write_wav_sync([np.zeros(480, dtype=np.float32)], str(tmp_path),
-                          sample_rate=48000, filename_stream=name)
-    assert writer.published_stats(name)[0] == before + 1
+    from chirp.constants import CHUNK_FRAMES
+    e = _real_entity()
+    try:
+        assert e.level_stats() is None             # nothing ingested yet
+        rng = np.random.default_rng(0)
+        quiet = (rng.standard_normal(CHUNK_FRAMES) * 0.001).astype(np.float32)
+        for _ in range(30):
+            e.ingest_chunk(quiet)
+        call = np.zeros(CHUNK_FRAMES, dtype=np.float32)
+        call[:100] = 0.25
+        e.ingest_chunk(call)
+        floor, peak = e.level_stats()
+        assert -62 < floor < -58                    # 0.001 RMS = -60 dBFS
+        assert abs(peak - 20 * np.log10(0.25)) < 0.01
+        # A fresh Start Acq forgets the previous run's level.
+        e._level_rms[:] = np.nan
+        e._level_peak[:] = np.nan
+        for _ in range(5):
+            e.ingest_chunk(np.zeros(CHUNK_FRAMES, dtype=np.float32))
+        floor, peak = e.level_stats()
+        assert floor == float('-inf') and peak == float('-inf')
+    finally:
+        e.close()
+
+
+def test_event_counts_saved_and_dropped(no_flush):
+    import numpy as np
+    import time as _t
+    from chirp.constants import CHUNK_FRAMES
+    e = _real_entity()
+    loud = np.full(CHUNK_FRAMES, 0.9, dtype=np.float32)
+    silent = np.zeros(CHUNK_FRAMES, dtype=np.float32)
+    try:
+        t0 = _t.time() - 1
+        e.min_total_cross_sec = 0.0
+        e.ingest_chunk(loud); e.ingest_chunk(silent)       # saved
+        e.ingest_chunk(loud); e.ingest_chunk(silent)       # saved
+        e.min_total_cross_sec = 2 * CHUNK_FRAMES / e.sample_rate
+        e.ingest_chunk(loud); e.ingest_chunk(silent)       # dropped
+        assert e.event_counts(t0) == (2, 1)
+        assert len(no_flush) == 2
+        # Older than the window → pruned, not counted.
+        assert e.event_counts(_t.time() + 10) == (0, 0)
+        assert e.event_counts(t0) == (0, 0)
+    finally:
+        e.close()
+
+
+def test_level_and_events_in_body():
+    e = ent('S1')
+    e.level_stats = lambda: (-63.4, -20.6)
+    e.event_counts = lambda since: (12, 3)
+    pub = H.HealthPublisher('9.9', clock=Clock(1000.0), wall=lambda: 0.0)
+    pub.started_wall = -7200.0
+    snap = pub.publish([e])
+    assert snap.streams[0].events_window_sec == 3600.0
+    v = _verdict(snap, HeartbeatCheck('a', URL_A))
+    assert ('- S1: ACQ+REC, level -63 dBFS (peak -21), last 60 min: '
+            '12 saved, 3 dropped (min total crossing)') in v.body
+    e.level_stats = lambda: (float('-inf'), float('-inf'))
+    e.event_counts = lambda since: (0, 0)
+    v = _verdict(pub.publish([e]), HeartbeatCheck('a', URL_A))
+    assert 'level: digital silence, last 60 min: 0 saved' in v.body
+    assert 'dropped' not in v.body
+    # Stopped acquisition: neither is reported (nothing is measured).
+    e.acq_running = False
+    v = _verdict(pub.publish([e]), HeartbeatCheck('a', URL_A))
+    assert 'level' not in v.body and 'saved' not in v.body
+
+
+# ── disk trend + machine ─────────────────────────────────────────────────────
+
+def test_disk_trend_days_to_full():
+    t = P.DiskTrend()
+    assert t.add('d', 0.0, 100.0) is None
+    assert t.add('d', 600.0, 99.9) is None          # < 30 min of history
+    # 10 GB used in 1 h → 90 GB left lasts 9 h.
+    days = t.add('d', 3600.0, 90.0)
+    assert days == pytest.approx(9 / 24)
+    assert t.add('d', 3660.0, 90.0) == pytest.approx(90 / (10 / 3660) / 86400)
+    assert t.add('x', 0.0, None) is None
+    # Not filling → nothing; a cleanup (free jumps up) restarts history.
+    t2 = P.DiskTrend()
+    t2.add('d', 0.0, 50.0)
+    assert t2.add('d', 4000.0, 50.0) is None
+    t2.add('d', 4100.0, 80.0)                       # files moved off
+    assert t2.add('d', 4200.0, 79.0) is None        # fresh history
+    # Old samples age out of the 24 h window.
+    t3 = P.DiskTrend()
+    t3.add('d', 0.0, 200.0)                         # fast early fill...
+    t3.add('d', 3600.0, 100.0)
+    for k in range(2, 30):                          # ...then slow
+        d = t3.add('d', k * 3600.0, 100.0 - (k - 1) * 0.1)
+    assert d > 30                                    # early burst forgotten
+    t3.forget_except({'other'})
+    assert t3.add('d', 0.0, 1.0) is None
+
+
+def test_days_to_full_in_body():
+    snap = _snap([ent('S1')])
+    v = _verdict(snap, HeartbeatCheck('a', URL_A),
+                 disk_free_gb={'rec_out': 250.0},
+                 disk_days_left={'rec_out': 12.4})
+    assert '250 GB free (~12 d to full)' in v.body
+    v = _verdict(snap, HeartbeatCheck('a', URL_A),
+                 disk_free_gb={'rec_out': 5.0},
+                 disk_days_left={'rec_out': 0.5})
+    assert '5.0 GB free (~12 h to full)' in v.body
+    v = _verdict(snap, HeartbeatCheck('a', URL_A),
+                 disk_free_gb={'rec_out': 900.0},
+                 disk_days_left={'rec_out': 4000.0})
+    assert '900 GB free (> 1 yr to full)' in v.body
+
+
+def test_machine_line():
+    snap = _snap([ent('S1')])
+    m = H.MachineFacts(boot_wall=3600.0 - 2 * 86400, reboot_pending='Windows Update')
+    v = _verdict(snap, HeartbeatCheck('a', URL_A), machine=m)
+    lines = v.body.splitlines()
+    assert lines[1].startswith('PC: up 2.0 d')
+    assert lines[1].endswith('; Windows reboot pending (Windows Update)')
+    v = _verdict(snap, HeartbeatCheck('a', URL_A),
+                 machine=H.MachineFacts(reboot_pending=None))
+    assert 'PC:' not in v.body
+    v = H.check_verdict(snap, HeartbeatCheck('a', URL_A), now=1000.0,
+                        wall_now=1.8e9, fail_after_sec=180.0,
+                        machine=H.MachineFacts(boot_wall=1.8e9 - 7200))
+    assert '\nPC: up 2.0 h (since ' in v.body
+
+
+def test_machine_facts_real():
+    import os
+    import time as _t
+    m = P.machine_facts()
+    if os.name != 'nt':
+        assert m is None
+        return
+    assert m.boot_wall is not None and m.boot_wall < _t.time()
+    assert m.reboot_pending in (None, 'Windows Update', 'servicing')
+
+
+def test_pinger_passes_machine_and_disk_trend():
+    post = FakePost()
+    free = iter([100.0, 90.0])
+    clk = Clock()
+    walls = iter([0.0, 3600.0])
+    p, *_ = _pinger([HeartbeatCheck('me', URL_A)], [ent('S1')], post=post,
+                    clk=clk,
+                    machine_fn=lambda: H.MachineFacts(boot_wall=0.0))
+    p._disk_fn = lambda d: next(free)
+    p._wall = lambda: next(walls)
+    p.tick()
+    assert 'PC: up 0 s' in post.calls[-1][1]
+    assert 'to full' not in post.calls[-1][1]
+    p.tick()
+    assert '90 GB free (~9 h to full)' in post.calls[-1][1]

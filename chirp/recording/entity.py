@@ -14,6 +14,7 @@ Post Phase 2/3 status:
   - c21: ingest_chunk runs on a dedicated background thread.
 """
 
+import collections
 import datetime
 import os
 import threading
@@ -54,6 +55,13 @@ from chirp.dsp import envelope as _envelope_mod
 from chirp.dsp import normalized_spectral_entropy as _spectral_entropy
 from chirp.recording.trigger import ThresholdRecorder
 from chirp.recording import writer as _wav_writer
+
+#: Heartbeat input-level history: one slot per ingested chunk. 8192
+#: chunks of 1024 frames covers the 60 s window up to ~139 kHz.
+LEVEL_RING_CHUNKS = 8192
+LEVEL_WINDOW_SEC = 60.0
+#: Saved/dropped event timestamps kept for the heartbeat's hourly count.
+EVENT_HISTORY_MAX = 20_000
 
 
 # ── Zero-run detector ──────────────────────────────────────────────────────
@@ -309,6 +317,19 @@ class RecordingEntity:
         # isn't watching are still surfaced after the fact. Cleared
         # explicitly via clear_saturation_flag().
         self.saturated_ever = False
+        # Heartbeat statistics, written by the ingest thread, read by the
+        # GUI tick (``level_stats`` / ``event_counts``). Per-chunk raw
+        # RMS and peak in a small ring (NaN = no data yet), and the wall
+        # times of saved / dropped events. A float store or a deque
+        # append is atomic under the GIL, so no lock: a reader at worst
+        # misses the chunk being written.
+        self._level_rms = np.full(LEVEL_RING_CHUNKS, np.nan, dtype=np.float32)
+        self._level_peak = np.full(LEVEL_RING_CHUNKS, np.nan, dtype=np.float32)
+        self._level_idx = 0
+        self._saved_event_walls: collections.deque = collections.deque(
+            maxlen=EVENT_HISTORY_MAX)
+        self._dropped_event_walls: collections.deque = collections.deque(
+            maxlen=EVENT_HISTORY_MAX)
         # Most recent PUBLISHED WAV whose audio contained clipped
         # samples, so the sticky "S" badge can name the file instead of
         # sending the user to chirp_errors.log to match timestamps by
@@ -1715,6 +1736,10 @@ class RecordingEntity:
                 self._latch_start_failure(f'{type(exc2).__name__}: {exc2}')
                 return
         self.acq_running = True
+        # A level from the previous run would describe a stream that is
+        # no longer being captured.
+        self._level_rms[:] = np.nan
+        self._level_peak[:] = np.nan
         # M5: anchor the capture wall clock to the sample counter.
         # The ring was drained at the last stop, so the next sample
         # ingested was captured essentially "now". Aware-UTC so a
@@ -1938,6 +1963,15 @@ class RecordingEntity:
         else:
             raw_peak = float(np.max(np.abs(display)))
         self.saturated = raw_peak >= 0.99
+        # Heartbeat input level (raw, pre-filter, like saturation): one
+        # RMS + peak per chunk. A few µs; never raises into ingest.
+        try:
+            i = self._level_idx % LEVEL_RING_CHUNKS
+            self._level_rms[i] = float(np.sqrt(np.mean(np.square(record))))
+            self._level_peak[i] = raw_peak
+            self._level_idx = i + 1
+        except Exception:
+            pass
         if self.saturated:
             # #28: latch the session-wide flag. Cleared only on
             # explicit user request via clear_saturation_flag().
@@ -2227,6 +2261,13 @@ class RecordingEntity:
             chunk_end_wall = chunk_end_wall,
         )
 
+        if report:
+            now_w = time.time()
+            for _ in report.get('flushed_spans') or ():
+                self._saved_event_walls.append(now_w)
+            for _ in report.get('discarded_spans') or ():
+                self._dropped_event_walls.append(now_w)
+
         # #32: paint the record_mask indicator buffer from the
         # recorder's span report. detect_mask_buffer was already
         # painted above from the SAME trigger_mask array the state
@@ -2353,6 +2394,50 @@ class RecordingEntity:
         else:
             buf[b0:] = False
             buf[:end - total] = False
+
+    # ── Heartbeat statistics (GUI tick) ───────────────────────────────────
+
+    def level_stats(self, window_sec: float = LEVEL_WINDOW_SEC
+                    ) -> tuple[float, float] | None:
+        """``(floor_dbfs, peak_dbfs)`` of the raw input over roughly the
+        last ``window_sec``: the floor is the 10th percentile of per-chunk
+        RMS (the quiet between calls — a dead or unplugged input sits far
+        below a live one even when nothing triggers), the peak the
+        loudest sample. None until acquisition has produced audio.
+        Digital silence reads as ``-inf``."""
+        try:
+            k = int(np.ceil(window_sec * self.sample_rate / CHUNK_FRAMES))
+            k = max(1, min(k, LEVEL_RING_CHUNKS))
+            idx = (self._level_idx - np.arange(1, k + 1)) % LEVEL_RING_CHUNKS
+            rms = self._level_rms[idx]
+            peak = self._level_peak[idx]
+            ok = ~np.isnan(rms) & ~np.isnan(peak)
+            if not ok.any():
+                return None
+            with np.errstate(divide='ignore'):
+                floor_db = float(20 * np.log10(np.percentile(rms[ok], 10)))
+                peak_db = float(20 * np.log10(np.max(peak[ok])))
+            return floor_db, peak_db
+        except Exception:
+            return None
+
+    def event_counts(self, since_wall: float) -> tuple[int, int]:
+        """``(saved, dropped)`` events published / discarded by the
+        min-total-crossing filter since ``since_wall``. A force-split
+        long event counts once per file part, like the files on disk.
+
+        Entries older than ``since_wall`` are discarded (the caller
+        always asks for the same trailing window), which keeps this
+        O(events in the window) per tick. ``popleft`` here and
+        ``append`` on the ingest thread are each atomic on a deque."""
+        def _n(dq):
+            try:
+                while dq and dq[0] < since_wall:
+                    dq.popleft()
+                return len(dq)
+            except Exception:
+                return 0
+        return _n(self._saved_event_walls), _n(self._dropped_event_walls)
 
     # ── Mini amplitude for sidebar ────────────────────────────────────────
 
