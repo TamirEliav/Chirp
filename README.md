@@ -4,7 +4,7 @@
 
 Chirp is a desktop application for multi-stream audio monitoring, visualization, and threshold-triggered recording. It was designed with bioacoustics research in mind but works for any audio analysis task.
 
-![Version](https://img.shields.io/badge/Version-v3.11.0-orange) ![Python](https://img.shields.io/badge/Python-3.11+-blue) ![PyQt5](https://img.shields.io/badge/GUI-PyQt5%20%2B%20pyqtgraph-green) ![License](https://img.shields.io/badge/License-MIT-yellow)
+![Version](https://img.shields.io/badge/Version-v3.11.1-orange) ![Python](https://img.shields.io/badge/Python-3.11+-blue) ![PyQt5](https://img.shields.io/badge/GUI-PyQt5%20%2B%20pyqtgraph-green) ![License](https://img.shields.io/badge/License-MIT-yellow)
 
 ---
 
@@ -116,6 +116,7 @@ Chirp is a desktop application for multi-stream audio monitoring, visualization,
 ### Unattended Rigs: Down Alerts & Auto-Start
 - **Heartbeat (♥ Heartbeat)** — a dead-man's switch on [healthchecks.io](https://healthchecks.io) (free tier, or self-hosted Healthchecks). While Chirp is alive and recording it pings your check every minute; if Windows restarts, the PC loses power or network, or Chirp crashes or freezes, the pings stop and healthchecks.io notifies you by email, phone app, Slack, etc.
 - **One check per person** — each check watches **all streams** or a chosen subset (e.g. streams 1–3 for you, 4–5 for a colleague). A crash silences every check; a stream problem that lasts (acquisition or recording stopped, device lost, inserted silence, output drive nearly full, a WAV write failure) fails only the checks watching that stream, with the reason in the message
+- **Status in every ping** — per stream: input level (noise floor and peak, so a dead mic shows even while it reads ACQ+REC), files in the current recording folder (today's day folder with a reference date; read from disk, so it survives a restart) with their size and audio length, clipped files, recordings saved and events dropped in the last hour, free space and days until the drive is full; plus PC uptime and whether Windows has a reboot pending
 - **Auto-start on launch** (⚙ Startup) — off / acquisition / acquisition + recording, so a rig that Windows restarted resumes recording without anyone at the keyboard. It only runs after a successful config load, and a stream whose saved input device is missing is held back rather than recording from the wrong microphone
 - Both are saved **on the computer**, not in the config file, so copying a config to another rig never makes it ping your checks or start recording by itself
 
