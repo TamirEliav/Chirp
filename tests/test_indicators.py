@@ -575,3 +575,22 @@ def test_entity_detect_buffer_respects_bandpass_filter(captured_flushes):
         assert region.any(), 'in-band tone failed to light up detect strip'
     finally:
         e.close()
+
+
+# ── Circular range helpers ──────────────────────────────────────────────
+
+@pytest.mark.parametrize('g_lo,g_hi', [(7, 13), (17, 23), (2, 8), (10, 20)])
+def test_or_and_clear_range_wrap_the_ring(g_lo, g_hi):
+    """A span crossing the ring's end marks (or clears) BOTH pieces —
+    the tail at the end of the buffer and the head at its start."""
+    total = 10
+    want = np.zeros(total, bool)
+    want[[g % total for g in range(g_lo, g_hi)]] = True
+
+    buf = np.zeros(total, bool)
+    RecordingEntity._or_range(buf, g_lo, g_hi, total)
+    assert np.array_equal(buf, want)
+
+    buf = np.ones(total, bool)
+    RecordingEntity._clear_range(buf, g_lo, g_hi, total)
+    assert np.array_equal(buf, ~want)
